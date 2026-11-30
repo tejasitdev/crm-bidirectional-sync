@@ -2,6 +2,45 @@
 
 Status: draft for review. All sections are written. The open questions are in §1.
 
+## Summary
+
+**Shape.** Two processes share one Postgres (§2):
+- **Webhook intake** is public and holds the HMAC secret. It verifies, deduplicates and stores each webhook, then answers 200.
+- **Sync worker** is private and holds the Salesforce credentials. It applies stored events, and is the single outbound sender at ≤ 80 requests/s, retries included.
+
+The only thing that crosses from intake to worker is an `inbound_events` row. Portal saves reach the worker through the `outbox`.
+
+**Key rules**
+
+| Problem | Rule | § |
+|---|---|---|
+| What we store | Per field: the current `value` and `version`, and what Salesforce holds (`sf_value`, `sf_occurred_at`). Every edit from either side is in `field_history`, which is never rewritten. Different fields never conflict. | §4, §7 |
+| Conflict, same field | **Seen-first.** An edit whose author saw the current value wins (portal: `base_version` matches; sales: our write's echo landed before their edit). A portal save that did not see it is **rejected for that field**, showing who changed it. A webhook that did not see our value wins only if it is later by more than ε = 2 s; inside ε, **Salesforce wins**. | §7 |
+| Duplicate webhook | `eventId` is inserted with `ON CONFLICT DO NOTHING` in the same transaction that stores the event. Dedup rows are kept 7 days, and history has a unique key on `(source, origin_id, field)` forever. | §8 |
+| Out of order | Salesforce events are compared per field by `ordered_at`. An older event becomes one history row with `applied = false` and changes no current value. For full-record input, fields not newer than `sf_occurred_at`, or equal to `sf_value`, are skipped. | §7, §8 |
+| Sync loop | Only a portal save, or a correction while `value ≠ sf_value`, queues a call. Our echo sets `sf_value` to what we sent, so the two agree and it stops. A value reformatted by automation is adopted if our edit still wins. At most 3 corrections per field per hour, then an alert. | §7, §9 |
+| Outbound queue | One pending and one in-flight row per record, merged field by field. A stale field (version changed) is dropped before sending. The payload is committed before the call. A timeout means one read, then at most one resend. | §4, §9 |
+| Creates | Our own `portal_id` for every record. Creates are upserts by `Portal_Id__c` (A16). A contact waits on `depends_on` until its customer has a Salesforce `Id`. | §6 |
+| Outage | The circuit opens after 30 s of failures. On recovery: reconcile from `reconciled_through − 1 h` up to now, **then** drain. A 15-minute reconcile (lagged by 2 min) also runs all the time, so a silent webhook stop is delayed, never lost. | §10 |
+
+**The 6-hour outage, worst case (portal at its 8 edits/s peak for all 6 hours):**
+
+```
+backlog:   8 edits/s × 21,600 s           = 172,800 pending calls (on disk)
+spare:     80 req/s − 8 new edits/s        = 72 req/s for the backlog
+drain:     172,800 ÷ 72                    = 2,400 s = 40 min
+typical:   1.1/s × 21,600 = 23,760;  23,760 ÷ (80 − 1.1) ≈ 301 s ≈ 5 min
+missed Salesforce changes: (6 h + 1 h margin) × 12/s ÷ 2,000 per page ≈ 152 calls ≈ 2 s, read before the drain
+```
+
+**What we watch (§11):** outbound lag (page if over 30 s for 5 min), inbound lag (page if over 30 s for 2 min), and webhook acceptance (page on a burst of 401s, or 15 min with no accepted webhook).
+
+**The open questions that change the design most (§1):**
+- **A7:** can we query what changed since T? Without it, recovery is a 19-hour re-read.
+- **A16:** may we add `Portal_Id__c`? The brief says Salesforce stays as it is.
+- **A10:** does the 30 s target apply during catch-up?
+- **A11:** what is the daily API allowance?
+
 ## 1. Assumptions and open questions
 
 Each assumption has the question we would ask the client and what changes if the answer goes the other way.
@@ -35,6 +74,7 @@ Each assumption has the question we would ask the client and what changes if the
 
 **A6. A slow-down signal arrives as HTTP 429 with a Retry-After header.**
 - *Question:* what is the exact signal, and do rejected calls count against the cap?
+- *If wrong:* the limiter keys on whatever signal Salesforce does send (for example a 503, or a limit header). If there is no signal at all, we rely on our own 80/s cap and treat repeated failures as the outage circuit in §10. If rejected calls count, a burst of rejections takes budget away from the drain, so the limiter backs off harder.
 
 **A11. Salesforce also enforces a rolling 24-hour API allowance. We assume it is at least 500,000 calls, shared with no other integration. This is unconfirmed.**
 - *Why it matters:* 80 requests/s sustained for a day would be 80 × 86,400 = 6,912,000 calls. A daily allowance would bind long before the per-second cap does.
@@ -59,6 +99,7 @@ Each assumption has the question we would ask the client and what changes if the
 
 **A9. When the Salesforce API is down, its webhooks are down as well, and Salesforce does not replay them.**
 - *Question:* does Salesforce retry webhooks? For how long, and does it replay them after an outage?
+- *If wrong (it does replay):* nothing breaks. Replayed events are deduplicated (§8), or matched against what the reconcile already recorded (§10). The reconcile stays, because we still cannot know whether a replay is complete.
 
 ### Latency target during catch-up
 
@@ -96,6 +137,7 @@ Each assumption has the question we would ask the client and what changes if the
 
 **A17. Customers are Salesforce Accounts and contacts are Contacts. A contact's "customer they belong to" is its `AccountId`.**
 - *Question:* is that the mapping, or does the client use a custom object?
+- *If wrong:* only the object names in the API calls and the `customerId` field (A18) change. If a contact can belong to several customers (a junction object), the customer link becomes a list, and §6's dependency rule applies to each entry.
 
 **A18. We add two fields to the webhook payload: `portalId` (the record's `Portal_Id__c`) and, for contacts, `customerId` (the `AccountId`).** The brief allows added fields if we say why:
 - `portalId` lets us match the echo of our own create even when it arrives before the create call returns, when we don't yet know the Salesforce `Id`. Without it, that echo would look like a new Salesforce record, and we would make a duplicate in the portal.
@@ -310,7 +352,7 @@ A record has at most one `pending` row, enforced by a unique index on `(object_t
 2. If R has no `pending` row, insert one, even when R has an in-flight row.
 3. An in-flight row is never modified. It is already on the wire, and changing it would make the record of what we sent wrong, which breaks echo matching.
 
-**Rules this forces on the worker (my additions, to check):**
+**Rules this forces on the worker:**
 - The worker does not pick up R's `pending` row while R has an in-flight row. Otherwise two calls for R could race, and the older one could land last in Salesforce.
 - If the `sending` row fails and will be retried while a `pending` row exists, fold it into the `pending` row. Fields already in the `pending` row keep their value because they are newer. Fields only in the failed row are added. The failed row is then deleted. This way one call carries both, and nothing older overwrites anything newer.
 - On HTTP success the row becomes `sent`. It is deleted when its echo is matched, or after the 15 s backstop read (§7).
@@ -516,8 +558,8 @@ On the current record:
 | Field | Meaning |
 |---|---|
 | `value`, `version` | The current winner. `version` is its `field_history` row id |
-| `occurred_at`, `source` | When the winner was made, on which clock (`salesforce` or `portal`) |
-| `sf_value`, `sf_occurred_at` | What Salesforce holds, according to the Salesforce event with the highest `occurredAt` we have seen. Echoes of our own writes count as Salesforce events |
+| `occurred_at`, `source` | When the winner was made, on which clock (`salesforce` or `portal`). Holds `ordered_at` (§4, §5) |
+| `sf_value`, `sf_occurred_at` | What Salesforce holds, according to the Salesforce event with the highest `ordered_at` we have seen. Echoes of our own writes count as Salesforce events |
 
 On each `field_history` row from a portal edit there is also `landed_at`: the `occurredAt` of that edit's echo, meaning when it landed in Salesforce, on Salesforce's clock. It is empty until the echo is matched.
 
@@ -525,10 +567,12 @@ On each `field_history` row from a portal edit there is also `landed_at`: the `o
 
 | Edit | Time field | Clock | Also carries |
 |---|---|---|---|
-| Webhook | `occurredAt` | Salesforce | `changedBy` |
+| Webhook | `occurredAt`, used as `ordered_at`, which is our `received_at` if `occurredAt` is more than 5 min in our future (§5) | Salesforce | `changedBy` |
 | Portal save | `occurred_at`, server clock at commit (never from the browser or the request) | Ours | Actor from the session, and the `version` of each field as the form loaded it (`base_version`) |
 
 ### The rule: incoming edit E against current winner W
+
+**All comparisons below use `ordered_at`** (§4). For a normal webhook that is its `occurredAt`; for a portal save it is the server time at commit. We write `occurredAt` below where the Salesforce event's own time is meant.
 
 **Step 1: did E see W?** If E's author had W in front of them, E is a deliberate change of W and wins, whatever the clocks say.
 
@@ -541,7 +585,7 @@ On each `field_history` row from a portal edit there is also `landed_at`: the `o
 
 If W is a portal edit that is **still queued**, it has not reached Salesforce, so a sales edit E did not see it.
 
-If W is a portal edit **in flight with no echo yet**, we cannot answer step 1. We **park E** (written to `field_history` as undecided) until W's echo arrives, then decide. If no echo arrives within **15 s**, we read the record from Salesforce once and use what it shows (A13). 15 s keeps the decision inside the 30 s target.
+If W is a portal edit **in flight with no echo yet**, we cannot answer step 1. We **park E** (written to `field_history` as undecided) until W's echo arrives, then decide. If no echo arrives within **15 s of Salesforce accepting our call** (the row reaching `sent`, §4, §9), we read the record from Salesforce once and use what it shows (A13). For a call that timed out, the 15 s count starts at the send instead (§9). 15 s keeps the decision inside the 30 s target.
 
 **Step 2: if E saw W, E wins.**
 
@@ -619,7 +663,7 @@ For each field in a matched echo:
 
 An echo whose `occurredAt` is older than a Salesforce edit we already applied changes nothing. Both times are on Salesforce's clock, and the newer one stands.
 
-The in-flight row ends when its echo is matched, or after the 15 s backstop read.
+The in-flight row ends when its echo is matched, or after the backstop read, 15 s after Salesforce accepted the call (§9).
 
 ### Ties, collected
 
@@ -693,7 +737,7 @@ worst days (A1):   (12 × 36,000) + (8 × 36,000) = 720,000/day
 That is small for Postgres. The retention period is set by how long Salesforce can redeliver, not by space.
 
 **Layer 2: history cannot hold the same edit twice, ever.** `field_history` has a unique constraint on `(source, origin_id, field)`. `origin_id` is the `eventId` for Salesforce edits and our save id for portal edits. History inserts use `ON CONFLICT DO NOTHING`. This covers what Layer 1 cannot:
-- **A redelivery after the 7-day dedup row is gone.** That includes your case: an old event arriving again after a newer one was applied. Its first arrival wrote one history row with `applied = false`. The second arrival hits the constraint, so it writes no new row, and because it is older than the winner it changes nothing else.
+- **A redelivery after the 7-day dedup row is gone.** That includes an old event arriving again after a newer one was applied. Its first arrival wrote one history row with `applied = false`. The second arrival hits the constraint, so it writes no new row, and because it is older than the winner it changes nothing else.
 - **A bug that bypasses Layer 1.**
 
 **Layer 3: a late echo can't write history.** Echoes never write their own history row (§7): a confirmed echo only sets `landed_at` on the portal edit's row. A duplicate echo that arrives after its in-flight row has ended, and after its dedup row has expired, matches nothing. It may only move `sf_value` forward if its `occurredAt` is newer than `sf_occurred_at` (it will not be, since the original already did that), and it creates no history row and queues nothing.
