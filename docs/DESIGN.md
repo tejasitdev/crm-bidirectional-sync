@@ -233,7 +233,24 @@ The UI shows each rejected field with who changed it and when, and the user can 
 
 ## 3. Subproblems in build order
 
-TBD
+**Principle: silent data loss first, loud failures later.** A wrong current value, a lost edit or a missing history row can go unnoticed for weeks. A rejected call or a stalled queue shows up on a dashboard within minutes. Each step ends with a test that would catch its failure. The brief's four demo checks are marked ★.
+
+| # | Subproblem | Why here | Sections |
+|---|---|---|---|
+| 1 | Per-field state, history, conflict rule, and the `portal_id` ↔ `sf_id` map | Every later step writes through these. A wrong rule here silently picks the wrong value or drops history. Nothing can be stored without knowing which record an event is for, so the ID map is needed from the first test | §4, §6 (IDs), §7 |
+| 2 | Duplicates and out-of-order events, including the intake transaction (dedup + store) and the full-record filter | Silent: a duplicate writes a second history row, and an old event can overwrite a new one. ★ duplicate, ★ older after newer | §5 (intake), §8 |
+| 3 | **Inbound reconcile after an outage** (the "changed since T" query through the full-record filter) | Silent: webhooks lost in an outage leave Postgres wrong with no error at all. It also rests on the biggest open question (A7), whose answer could change the design, so we want it early | §10, A7, A8 |
+| 4 | Outbox, rate limiter, retries, staleness check, timeouts | First loud part. It is a prerequisite for 5 and 6, and it holds the restart guarantee. ★ pending call survives a restart with Salesforce down | §4, §9 (timeouts), A4, A6 |
+| 5 | Echoes, loop rule, corrections | It can only be tested once we send. Silent if wrong: Salesforce quietly holds a different value from us. ★ webhook not sent back | §7 (corrections), §9 |
+| 6 | Creates, upsert, dependencies, early contact or edit | Duplicate records are silent, but they need 4 and 5 to exist, and most of the risk is in A16, which is a question for the client | §6 |
+| 7 | Outage drain: reconcile before drain, fast lane, the arithmetic | Mostly the outbox from 4 running at volume. What is left is ordering and the A10 decision | §10 |
+| 8 | Intake HTTP edge: signature, checks, response codes | Well understood and easy to test, so low uncertainty. It must be done **before anything faces the internet**, though, because a missing signature check is silent too | §2, §5 |
+| 9 | Alert thresholds | The metrics themselves are built with the step they measure. This step only sets the thresholds and who is called | §11 |
+
+**Where this differs from the first proposed order** (1 state/history/conflict, 2 dupes/order, 3 outbox, 4 echo, 5 creates, 6 outage, 7 intake, 8 monitoring):
+- **The ID map moved into step 1.** Every event names a Salesforce `Id`, and every row we store keys on `portal_id`. The conflict rule cannot be tested without the map, so it is not part of "creates".
+- **The inbound reconcile was split out of "outage" and moved to step 3.** Lost webhooks are the purest case of silent loss. The drain half of the outage (step 7) is a loud, queue-shaped problem and stays late.
+- **Step 8 got a note.** Building intake late is fine. Exposing anything without it is not.
 
 ## 4. Data we store
 
