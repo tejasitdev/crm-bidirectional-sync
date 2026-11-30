@@ -361,7 +361,46 @@ That is small for Postgres. The retention period is set by how long Salesforce c
 
 ## 9. Loop prevention
 
-TBD
+**Rule.** Only two things put a row in the outbox:
+1. a portal save, and
+2. a correction, which is queued only while a field's `value ≠ sf_value` (§7).
+
+A webhook never queues anything directly. It updates `value` and/or `sf_value` by the §7 rules, and then the correction check runs. Every write we make comes back as an echo that sets `sf_value` to what we sent, so after the echo the two agree and nothing more is queued.
+
+**Finance edits: sent once, the echo stops it.**
+
+| Step | `value` | `sf_value` | Queued? |
+|---|---|---|---|
+| Finance saves city = Noida (§4: history row, outbox row) | Noida | Pune | yes, the save |
+| Payload committed, call made (§4) | Noida | Pune | in flight |
+| Echo arrives: `changedBy` = integration user, in-flight row matches (§7). Sets `landed_at`, no history row | Noida | Noida | no: they agree. **Stops.** |
+
+**Sales edits: applied, never sent back.**
+
+| Step | `value` | `sf_value` | Queued? |
+|---|---|---|---|
+| Sales sets city = Delhi; webhook arrives, deduped (§8), wins (§7) | Delhi | Delhi | no: one event set both |
+
+The only way a sales edit leads to a write is if it *loses* under §7. Then `value ≠ sf_value`, and we send the winner back as a correction. That is a deliberate correction, not a loop, and its echo stops it the same way as in the first table.
+
+**Echo arriving after the 15 s backstop.** The backstop read (§7) is processed exactly as the echo would have been. It ends the in-flight row, sets `sf_value` and `sf_occurred_at` from the record's last-modified time, and sets `landed_at` once. The real echo arriving later:
+- is deduped as a new `eventId` (§8 Layer 1), but then matches no in-flight row, so it is a late echo (§8 Layer 3);
+- writes **no history row**, because echoes never do;
+- can only move `sf_value` forward if its `occurredAt` is newer than `sf_occurred_at`. It is not. The 15 s count starts when Salesforce accepts our call (`sent`, §4), so the write has already landed when we read, and the record time we read is at or after the moment it landed;
+- leaves `landed_at` alone, because it is already set;
+- queues nothing, since `value` and `sf_value` are unchanged.
+
+**Our call times out.** Salesforce never says it accepted the call, so the row never reaches `sent` and the 15 s above never starts. We do not know whether the write landed. Only a timeout, or a connection dropped after the request went out, is unknown. A refused connection or an error status Salesforce returned did not land, and is simply retried with backoff.
+- For an unknown outcome, **the 15 s counts from when we sent**. Then we read the record once.
+- **The read shows our value:** it landed. Process the read as a backstop read (above): the in-flight row ends, and `sf_value` and `landed_at` are set. Our value can only be there if the write landed before the read, so a late echo is still older than the record time we read and changes nothing.
+- **The read does not show our value:** process the read as full-record input (§7) to update `sf_value`, end the in-flight row, and let the normal rules decide. If our value is still the winner, `value ≠ sf_value`, so it is **resent once** as a correction, through the staleness check (§4).
+- **Then the original lands late anyway:** its echo matches the resend's in-flight row and confirms the same value. The resend's own echo then arrives as a late echo and changes nothing. If the original lands after a newer sales edit, its echo makes `sf_value` our old value, and the §7 correction puts the winner back. Both paths end.
+- **Cost:** at most 1 read and 1 resend per timeout, both counted against the rate cap. An update with the same values is harmless to repeat. This rule is for updates only. A resent *create* could make a duplicate record in Salesforce, so creates need their own idempotency key (§6).
+- **During an outage the read fails too.** The row stays in flight and the read is retried with backoff, then done first when Salesforce comes back. That is one read per record with an unknown call, not one per backlog row, because only one call per record can be in flight.
+
+**One extra check, which covers the backstop and any other race:** when the worker claims a correction row, it re-checks `value ≠ sf_value` in the same transaction as the staleness check (§4). If they already agree, for example because a late echo has just arrived, the correction is dropped without a call.
+
+**Safety net (§7):** more than 3 corrections for one field in an hour stops corrections for that field and alerts. If an automation we don't know about makes a loop that the rules above miss, it is capped at 3 calls and reaches a person.
 
 ## 10. Six-hour Salesforce outage
 
