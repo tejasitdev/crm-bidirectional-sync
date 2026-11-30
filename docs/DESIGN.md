@@ -36,6 +36,16 @@ Each assumption has the question we would ask the client and what changes if the
 **A6. A slow-down signal arrives as HTTP 429 with a Retry-After header.**
 - *Question:* what is the exact signal, and do rejected calls count against the cap?
 
+**A11. Salesforce also enforces a rolling 24-hour API allowance. We assume it is at least 500,000 calls, shared with no other integration. This is unconfirmed.**
+- *Why it matters:* 80 requests/s sustained for a day would be 80 × 86,400 = 6,912,000 calls. A daily allowance would bind long before the per-second cap does.
+- Our use per 24 hours:
+  - Normal day: 100,000 edits × 40% from the portal = 40,000 calls, plus 10% retries ≈ **44,000 calls** (9% of the assumed allowance).
+  - Worst day, with the portal at peak for the whole business day: 8 × 36,000 = **288,000 calls** (58%). An outage does not add to this, because the backlog is the same edits sent later.
+  - Reconcile reads after an outage: about 130 calls if A7 holds as assumed, or 259,200 if the query returns IDs only. In the IDs-only case, a worst day plus reconcile is 547,200, which breaks 500,000.
+  - A full 5,000,000-record re-read (no "changed since" query) does not fit in one day under any plausible allowance. It would have to be spread over several days.
+- *Question:* what is the org's 24-hour allowance, is it rolling or calendar, and which other integrations draw from it?
+- *If it is lower (for example 100,000):* the worst day breaks the allowance even without an outage. We would need the batch endpoint (A5), or we would hold the backlog at a lower rate and alert when 80% of the allowance is used.
+
 ### Outage recovery
 
 **A7. Salesforce offers a "records changed since T" query that returns field values, 2,000 records per page.**
@@ -67,7 +77,49 @@ TBD
 
 ## 4. Data we store
 
-TBD
+The rest of the schema (current record tables, ID mapping, webhook dedup) is TBD. Two tables are fixed now, and they are kept separate on purpose. The **queue** holds what Salesforce still needs to receive, and it merges. The **history log** holds every edit that ever happened, and it never merges or deletes.
+
+### Outbound queue: `outbox`
+
+| Column | Meaning |
+|---|---|
+| `id` | Row id |
+| `object_type`, `record_id` | The record this call will update |
+| `fields` | JSON map of field → latest value to send |
+| `status` | `pending` or `sending` |
+| `attempts`, `next_attempt_at` | Retry state; survives restarts |
+| `created_at`, `updated_at` | Server clock |
+
+A record has at most one `pending` row, enforced by a unique index on `(object_type, record_id)` where `status = 'pending'`. It also has at most one `sending` row.
+
+**Merge rule for a new portal edit to record R:**
+1. If R has a `pending` row, merge the edit into it field by field. A field in the new edit overwrites that field's value in the row. Other fields in the row stay as they are.
+2. If R has no `pending` row, insert one, even when R has a `sending` row.
+3. A `sending` row is never modified. It is already on the wire, and changing it would make the record of what we sent wrong.
+
+**Rules this forces on the worker (my additions, to check):**
+- The worker does not pick up R's `pending` row while R has a `sending` row. Otherwise two calls for R could race, and the older one could land last in Salesforce.
+- If the `sending` row fails and will be retried while a `pending` row exists, fold it into the `pending` row. Fields already in the `pending` row keep their value because they are newer. Fields only in the failed row are added. The failed row is then deleted. This way one call carries both, and nothing older overwrites anything newer.
+- On success, the `sending` row is deleted.
+
+**Effect on the arithmetic:** the backlog is now bounded by the number of distinct records edited, not the number of edits. The 172,800 in §10 stays as the worst case, where every edit hits a different record.
+
+### History log: `field_history`
+
+One row per field per edit, from either side. It is append-only: no updates and no deletes.
+
+| Column | Meaning |
+|---|---|
+| `object_type`, `record_id`, `field` | What changed |
+| `old_value`, `new_value` | Before and after, as we saw them |
+| `actor` | Salesforce: `changedBy` from the webhook. Portal: the signed-in user from the session, not from the request body |
+| `source` | `salesforce` or `portal` |
+| `occurred_at` | Salesforce: `occurredAt`. Portal: server clock at save |
+| `recorded_at` | Server clock when we wrote the row |
+| `origin_id` | Salesforce `eventId`, or our id for the portal save |
+| `applied` | Whether this edit became the current value (false for an older edit that arrived late) |
+
+A portal save writes the record, its `field_history` rows, and the `outbox` merge **in one Postgres transaction**. Merging in the queue therefore never loses history. If finance changes the city twice before the first change is sent, Salesforce gets one call with the second value, and the history keeps both edits with their actors and times.
 
 ## 5. Inbound path (webhook → Postgres)
 
@@ -75,7 +127,7 @@ TBD
 
 ## 6. Outbound path (portal edit → Salesforce)
 
-TBD. Capacity check at peak: 8 calls/s plus 10% retries ≈ 8.8 calls/s, which is 11% of the 80/s ceiling. Queue wait is negligible. End-to-end delay is how often the worker checks for work (about 1 s) plus the Salesforce response time (0.3–1 s). That is well under 30 s.
+TBD. The queue and its merge rule are in §4. Capacity check at peak: 8 calls/s plus 10% retries ≈ 8.8 calls/s, which is 11% of the 80/s ceiling. Queue wait is negligible. End-to-end delay is how often the worker checks for work (about 1 s) plus the Salesforce response time (0.3–1 s). That is well under 30 s.
 
 ## 7. Conflict rule (both sides change the same record)
 
@@ -154,7 +206,7 @@ The only difference is who waits:
 
 | Cost | Size | Mitigation |
 |---|---|---|
-| Stale overwrite: a new edit to record R goes out, then R's older backlog entry overwrites it | Correctness bug, no time cost | Keep pending work per record. When R is sent, send the latest value of every pending field on R and retire R's backlog entries. This also saves calls. |
+| Stale overwrite: a new edit to record R goes out, then R's older backlog entry overwrites it | Correctness bug, no time cost | Handled by the `outbox` merge rule (§4): one `pending` row per record, merged field by field, so there is no older entry left behind to land later. This also saves calls. |
 | New edit sent before Salesforce's missed changes are read (see "Order" above) | With A7 values: fast lane opens after the ~2 s reconcile, **+2 s** | With A7 IDs only: read R from Salesforce before writing it. That is 2 calls per new edit, so 16/s. The backlog gets 64/s. 172,800 ÷ 64 = 2,700 s = 45 min, so **+5 min**. Including the 259,200 reads: 432,000 ÷ 64 = 6,750 s ≈ 112.5 min against 432,000 ÷ 72 = 6,000 s = 100 min, so **+12.5 min**. |
 | A portal burst starves the backlog | None at 8/s | Cap the fast lane at 40/s, so the backlog always gets at least 40/s. Above that, new edits queue too and A10 is breached. That breach should raise an alert. |
 | Code complexity | Two lanes, per-record merging, a "reconciled" flag | If the client says new edits may wait (A10), skip the fast lane. |
