@@ -67,6 +67,21 @@ Each assumption has the question we would ask the client and what changes if the
 - *Question for the client:* while we drain the post-outage backlog, must new edits still reach Salesforce within 30 s? Or may they wait behind the backlog, which is up to about 40 minutes at our assumed rate?
 - *If new edits may wait:* we drop the fast lane (§10) and use one first-in-first-out queue. That gives the same drain time with simpler code.
 
+### Clocks and echoes
+
+**A12. The Salesforce and portal clocks differ by at most ε = 2 s. Both are synced to network time.**
+- *Question:* can we confirm Salesforce's clock accuracy? We will measure the offset ourselves from the HTTP `Date` header on every Salesforce response, which has 1-second resolution.
+- *If the drift is larger:* the window where §7 has to guess widens. A measured offset above ε raises an alert (§11).
+
+**A13. Every write we make comes back as a webhook (an echo) with `changedBy` = our integration user. The echo includes any field values that Salesforce automation (flows, triggers) changed during our write.**
+- *Question:* does automation run as our integration user or as a separate automation user? Can an echo be lost?
+- *If automation runs as another user:* we add that user to the echo match in §7. *If echoes can be lost:* the 15 s backstop read in §7 covers it, at one extra call per lost echo.
+
+**A14. When two edits on opposite sides did not see each other and are within ε, Salesforce wins.**
+- *Why:* a tie then never forces a correction write, so sales users do not see their value flip.
+- *Question:* should some fields belong to one side instead? For example, finance could own the billing city and sales the phone.
+- *If yes:* a per-field owner replaces this tie rule. The rest of §7 is unchanged.
+
 ## 2. Systems, who calls whom, interfaces
 
 TBD
@@ -86,23 +101,23 @@ The rest of the schema (current record tables, ID mapping, webhook dedup) is TBD
 | `id` | Row id |
 | `object_type`, `record_id` | The record this call will update |
 | `fields` | JSON map of field → `{value, version}`. `version` is the `field_history` row id of the portal edit that set this value |
-| `status` | `pending` or `sending` |
+| `status` | `pending`, `sending` (call made, no answer yet) or `sent` (Salesforce accepted it, echo not yet matched) |
 | `attempts`, `next_attempt_at` | Retry state; survives restarts |
 | `created_at`, `updated_at` | Server clock |
 
-A record has at most one `pending` row, enforced by a unique index on `(object_type, record_id)` where `status = 'pending'`. It also has at most one `sending` row.
+A record has at most one `pending` row, enforced by a unique index on `(object_type, record_id)` where `status = 'pending'`. It also has at most one **in-flight** row, meaning `sending` or `sent`. A write stays in flight until its echo is matched (§7), not just until the HTTP response, because the echo is what tells us when the write landed.
 
 **Merge rule for a new portal edit to record R:**
 1. If R has a `pending` row, merge the edit into it field by field. A field in the new edit overwrites that field's value in the row. Other fields in the row stay as they are.
-2. If R has no `pending` row, insert one, even when R has a `sending` row.
-3. A `sending` row is never modified. It is already on the wire, and changing it would make the record of what we sent wrong.
+2. If R has no `pending` row, insert one, even when R has an in-flight row.
+3. An in-flight row is never modified. It is already on the wire, and changing it would make the record of what we sent wrong, which breaks echo matching.
 
 **Rules this forces on the worker (my additions, to check):**
-- The worker does not pick up R's `pending` row while R has a `sending` row. Otherwise two calls for R could race, and the older one could land last in Salesforce.
+- The worker does not pick up R's `pending` row while R has an in-flight row. Otherwise two calls for R could race, and the older one could land last in Salesforce.
 - If the `sending` row fails and will be retried while a `pending` row exists, fold it into the `pending` row. Fields already in the `pending` row keep their value because they are newer. Fields only in the failed row are added. The failed row is then deleted. This way one call carries both, and nothing older overwrites anything newer.
-- On success, the `sending` row is deleted.
+- On HTTP success the row becomes `sent`. It is deleted when its echo is matched, or after the 15 s backstop read (§7).
 
-**Staleness check before every send.** In the same transaction that moves a row from `pending` to `sending`, lock R and check each queued field:
+**Staleness check before every send.** In the same transaction that moves a row from `pending` to `sending`, lock R and check each queued field. That transaction **commits before the HTTP call starts**, so the exact payload is on disk before Salesforce can echo it. The echo can arrive before the call returns.
 1. The current record table stores, for each field, the `field_history` id of its current value (schema TBD). Compare that id with the field's `version` in the row.
 2. If they match, the queued value is still current, so keep the field.
 3. If they differ, something newer won since we queued it, for example a sales edit applied by webhook or by the post-outage reconcile. Drop that field from the call. Nothing is lost: the portal edit is still in `field_history`.
@@ -113,7 +128,7 @@ A record has at most one `pending` row, enforced by a unique index on `(object_t
 
 The check compares versions, not values, because of this sequence: portal sets city = Noida, sales sets Delhi, then sales sets Noida again. A value comparison would say the queued Noida is still current and send it. That is harmless but wasted, and it would come back as an echo webhook. A version comparison drops it correctly.
 
-**Gap it does not close:** a sales edit made in Salesforce after our check but before our call lands. Postgres has not seen that edit yet, so no local check can catch it. Closing it needs a conditional update from Salesforce ("only if unchanged since X"), or the conflict rule in §7 settling it when that edit's webhook arrives. This is still open.
+**Gap it does not close on its own:** a sales edit made in Salesforce after our check but before our call lands. Postgres has not seen that edit yet, so no local check can catch it. §7 closes it after the fact: we track what Salesforce holds per field and send a correction when it disagrees with the winner.
 
 **Effect on the arithmetic:** the backlog is now bounded by the number of distinct records edited, not the number of edits. The 172,800 in §10 stays as the worst case, where every edit hits a different record.
 
@@ -144,7 +159,101 @@ TBD. The queue and its merge rule are in §4. Capacity check at peak: 8 calls/s 
 
 ## 7. Conflict rule (both sides change the same record)
 
-TBD
+Edits to different fields never conflict. Each field is decided on its own, so finance's city and sales' phone both survive. This section is about two edits to the **same field**.
+
+### What we store per field
+
+On the current record (the rest of the schema is still TBD):
+
+| Field | Meaning |
+|---|---|
+| `value`, `version` | The current winner. `version` is its `field_history` row id |
+| `occurred_at`, `source` | When the winner was made, on which clock (`salesforce` or `portal`) |
+| `sf_value`, `sf_occurred_at` | What Salesforce holds, according to the Salesforce event with the highest `occurredAt` we have seen. Echoes of our own writes count as Salesforce events |
+
+On each `field_history` row from a portal edit there is also `landed_at`: the `occurredAt` of that edit's echo, meaning when it landed in Salesforce, on Salesforce's clock. It is empty until the echo is matched.
+
+### Which time field we use
+
+| Edit | Time field | Clock | Also carries |
+|---|---|---|---|
+| Webhook | `occurredAt` | Salesforce | `changedBy` |
+| Portal save | `occurred_at`, server clock at commit (never from the browser or the request) | Ours | Actor from the session, and the `version` of each field as the form loaded it (`base_version`) |
+
+### The rule: incoming edit E against current winner W
+
+**Step 1: did E see W?** If E's author had W in front of them, E is a deliberate change of W and wins, whatever the clocks say.
+
+| E | W | E saw W when… |
+|---|---|---|
+| Portal save | Anything | `E.base_version == W.version`. The form showed W. |
+| Salesforce edit | Portal edit | `W.landed_at < E.occurredAt`. W was in Salesforce when the sales user saved. Both times are on Salesforce's clock. |
+| Salesforce edit | Salesforce edit | Same clock: compare `occurredAt` (out-of-order handling is in §8). |
+| Portal save | Portal save | Saves lock the record and commit one at a time, so W is always visible to a form loaded after it. |
+
+If W is a portal edit that is **still queued**, it has not reached Salesforce, so a sales edit E did not see it.
+
+If W is a portal edit **in flight with no echo yet**, we cannot answer step 1. We **park E** (written to `field_history` as undecided) until W's echo arrives, then decide. If no echo arrives within **15 s**, we read the record from Salesforce once and use what it shows (A13). 15 s keeps the decision inside the 30 s target.
+
+**Step 2: if E saw W, E wins.**
+
+**Step 3: if neither saw the other, the edits are concurrent.**
+- *Portal vs portal:* reject the stale field in the later save. That user sees "changed by X at T", and can review and save again. We do not silently overwrite a colleague.
+- *Salesforce vs portal:* compare the two timestamps across clocks. The later one wins **only if it is later by more than ε = 2 s** (A12). Within ε we cannot tell the order, so **Salesforce wins** (A14).
+
+**Step 4: record both.** The winner becomes current. The loser is in `field_history` with `applied = false`, so its value, actor and time are kept.
+
+"Saw" on the Salesforce side means "was in Salesforce when the sales user saved". Salesforce does not tell us what was actually on that user's screen, so a page left open for an hour still counts as having seen the value. This is a limit of what we can know, not a choice.
+
+### Worked examples
+
+**Finance corrects a sales edit.** Sales sets city = Delhi at 10:00:00. Finance opens the record, sees Delhi, and saves Noida at 10:00:01. `base_version` = Delhi's version, so finance saw it and **Noida wins**. The two are 1 s apart, inside ε, but ε is never consulted.
+
+**Sales corrects a portal edit.** Finance saves Noida at 10:00:00. It lands in Salesforce, and the echo says 10:00:01. Sales changes it to Delhi at 10:00:05 (Salesforce clock). `landed_at` 10:00:01 < 10:00:05, so sales saw Noida and **Delhi wins**.
+
+**Truly concurrent.** Finance loaded the form before sales' Delhi edit existed and saves Noida 1 s after it. `base_version` ≠ Delhi's version, so finance did not see it. 1 s is within ε, so **Delhi wins** and Noida is kept in history with `applied = false`.
+
+### Keeping Salesforce in line: corrections
+
+The local rules decide the winner in Postgres. Salesforce can still hold something else. This happens when a sales edit lands between our staleness check (§4) and our call landing, so our older value overwrites it in Salesforce.
+
+**Rule:** whenever the winner or `sf_value` changes for a field, compare them. If `value ≠ sf_value` and the record has no write in flight, queue a correction carrying the winner's value and version. The staleness check accepts it, because that version is current.
+
+| Time | Event | Winner (Postgres) | `sf_value` |
+|---|---|---|---|
+| 10.0 ours | Finance saves Noida; check passes; payload committed; call starts | Noida | Pune |
+| 11.0 SF | Sales sets Delhi in Salesforce | Noida | Pune |
+| 12.0 SF | Our call lands and overwrites Delhi | Noida | Pune |
+| — | Delhi webhook arrives. W = Noida is in flight with no echo, so it is parked | Noida | Delhi (11.0) |
+| — | Echo of our write arrives, `occurredAt` 12.0. `landed_at` = 12.0 > 11.0, so sales did not see Noida. Concurrent, 1 s apart, within ε, **Delhi wins** | Delhi | Noida (12.0) |
+| — | `value` Delhi ≠ `sf_value` Noida, so a correction is queued and sent | Delhi | Noida |
+| — | Correction's echo arrives | Delhi | Delhi: agree, stop |
+
+**Why it stops:** a correction is only queued while `value ≠ sf_value`, and its echo makes them equal. Another correction needs another disagreement, and only a new edit can cause one. As a safety net, if one field gets **more than 3 corrections in an hour**, we stop correcting it and alert. That catches automation we do not know about.
+
+### Echoes and Salesforce automation
+
+**Matching.** A webhook is an echo of our write when `changedBy` is our integration user (A13) and the record has an in-flight row. The payload was committed before the call (§4), so a match works even when the echo beats the HTTP response.
+
+For each field in a matched echo:
+- **Same value as we sent:** this confirms the write. Set `landed_at` on the edit's history row, and update `sf_value` / `sf_occurred_at`. It is not a new edit: no new history row, nothing queued.
+- **Different value:** Salesforce automation changed what we sent, for example a flow reformatting `+919876543210` to `+91 98765 43210`. **Adopt Salesforce's value as the winner.** We write a new history row with `source = salesforce` and actor "Salesforce automation, on write by <portal user>", and set `value = sf_value`. They now agree, so nothing is corrected. Without this, we would send our format, the flow would reformat it, and we would correct it again, forever.
+- **A field we did not send:** automation side effect. Treat it as an ordinary Salesforce edit through steps 1–4.
+
+An echo whose `occurredAt` is older than a Salesforce edit we already applied changes nothing. Both times are on Salesforce's clock, and the newer one stands.
+
+The in-flight row ends when its echo is matched, or after the 15 s backstop read.
+
+### Ties, collected
+
+| Tie | Resolution |
+|---|---|
+| Portal vs Salesforce within ε, neither saw the other | Salesforce wins (A14) |
+| Exactly equal timestamps across clocks | Same as above: inside ε |
+| Two Salesforce events with the same `occurredAt` | Higher `eventId` wins. Consistent, though not meaningful (§8) |
+| Two portal saves | Cannot tie: the record lock serializes them, and history ids come from a sequence |
+
+This rule also changes §9: an echo is never simply dropped. It updates `sf_value`, and either confirms our write or is adopted.
 
 ## 8. Duplicate and out-of-order webhooks
 
