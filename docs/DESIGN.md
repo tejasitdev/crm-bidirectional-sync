@@ -82,6 +82,13 @@ Each assumption has the question we would ask the client and what changes if the
 - *Question:* should some fields belong to one side instead? For example, finance could own the billing city and sales the phone.
 - *If yes:* a per-field owner replaces this tie rule. The rest of §7 is unchanged.
 
+### Webhook delivery
+
+**A15. A redelivered webhook carries the same `eventId` as the original, and Salesforce stops redelivering an event within 72 hours.**
+- *Question:* is `eventId` stable across redeliveries? What is the longest gap between two deliveries of one event?
+- *If `eventId` changes on redelivery:* we dedup on a content key instead: `(recordId, occurredAt, changedBy, hash of changedFields)`. Two genuinely different edits with all four equal are practically impossible.
+- *If redelivery can come later than 72 hours:* we lengthen the dedup retention in §8 to match. The history guard in §8 stops duplicate history rows either way.
+
 ## 2. Systems, who calls whom, interfaces
 
 TBD
@@ -134,7 +141,7 @@ The check compares versions, not values, because of this sequence: portal sets c
 
 ### History log: `field_history`
 
-One row per field per edit, from either side. It is append-only: no updates and no deletes.
+One row per field per edit, from either side. What happened (value, actor, times, source) is never changed or deleted. Only two columns are filled in later, and each only once: `applied`, when a parked edit is decided (§7), and `landed_at`, when a portal edit's echo is matched (§7). A unique constraint on `(source, origin_id, field)` means the same edit can never be recorded twice (§8).
 
 | Column | Meaning |
 |---|---|
@@ -145,7 +152,8 @@ One row per field per edit, from either side. It is append-only: no updates and 
 | `occurred_at` | Salesforce: `occurredAt`. Portal: server clock at save |
 | `recorded_at` | Server clock when we wrote the row |
 | `origin_id` | Salesforce `eventId`, or our id for the portal save |
-| `applied` | Whether this edit became the current value (false for an older edit that arrived late) |
+| `applied` | Whether this edit became the current value (false for an older edit that arrived late). Empty while parked |
+| `landed_at` | Portal edits only: the echo's `occurredAt`, meaning when it landed in Salesforce (§7) |
 
 A portal save writes the record, its `field_history` rows, and the `outbox` merge **in one Postgres transaction**. Merging in the queue therefore never loses history. If finance changes the city twice before the first change is sent, Salesforce gets one call with the second value, and the history keeps both edits with their actors and times.
 
@@ -212,7 +220,14 @@ The post-outage reconcile query (A7) returns whole records with one record-level
 
 > Sales changes only the phone during the outage. The reconcile returns the record with city = Pune and the phone change's timestamp. Our queued Noida is waiting. If city = Pune counted as a new Salesforce edit, it would beat Noida, and the staleness check would drop Noida. Finance's change would be lost to a value nobody edited.
 
-**Rule:** for full-record input, a field counts as a Salesforce edit **only if its value differs from `sf_value`**. A field equal to `sf_value` tells us Salesforce still holds what we already knew, so it creates no edit, no history row and no conflict. Fields that differ go through steps 1–4 as ordinary Salesforce edits.
+**Rule:** for full-record input, check each field in this order:
+1. **If the event is not newer than `sf_occurred_at`, skip the field.** We already know a later Salesforce state for it. A difference from `sf_value` here only means the value has moved on since this snapshot, not that this event changed it. Equal timestamps are skipped too.
+2. **If its value equals `sf_value`, skip the field.** Salesforce still holds what we already knew.
+3. **Otherwise it is a Salesforce edit.** It goes through steps 1–4.
+
+A skipped field creates no edit, no history row and no conflict.
+
+Changed-fields-only events are different. Every field they name was really changed by that event, so an older one still gets its one history row with `applied = false` (§8). Only full-record snapshots are skipped.
 
 For changed-fields-only webhooks the payload already names what changed, so every field in it is an edit. If webhooks turn out to carry the full record, this same filter applies to them, so the design works under either answer.
 
@@ -220,6 +235,8 @@ For changed-fields-only webhooks the payload already names what changed, so ever
 - *The timestamp is the record's, not the field's.* A changed field gets the record's last-modified time, which may be later than when that field actually changed. In an ε comparison this can only make the Salesforce edit look newer, so the error leans towards Salesforce winning.
 - *The actor is the record's last modifier,* who may not be the person who changed this field. History records it as "last modifier per reconcile", not as a confirmed actor (A8).
 - *A → B → A in Salesforce during the outage* is invisible: the field equals `sf_value`, so it counts as unchanged. A queued portal value would then be sent over a sales edit that restored A. Only field history from Salesforce (A8) could close this.
+- *Out-of-order full-record events lose changes in between.* Say event 1 (10:00, Asha) changes the city and event 2 (10:05, Ravi) changes the phone, and event 2 arrives first. Its snapshot shows the new city, which differs from `sf_value`, so the city change is recorded at 10:05 **under Ravi**. When event 1 arrives, it is older than `sf_occurred_at`, so it is skipped. The current value is right, but the history has the wrong actor and time for the city, and Asha's edit is not in it. This is the price of not writing false rows from stale snapshots.
+- This is a strong reason to prefer changed-fields-only webhooks, which have neither problem. It is worth asking the client to configure that if they can.
 
 ### Worked examples
 
@@ -278,7 +295,69 @@ This rule also changes §9: an echo is never simply dropped. It updates `sf_valu
 
 ## 8. Duplicate and out-of-order webhooks
 
-TBD
+### Out of order (summary; the rules are in §7)
+
+Salesforce events are compared with each other per field by `occurredAt`, on one clock. An event older than the current Salesforce winner is still a real edit. It gets **one** history row with `applied = false`, and changes neither `value` nor `sf_value` (`sf_value` only moves to a newer `occurredAt`). Ties on `occurredAt` go to the higher `eventId`. Against a portal value, §7 steps 1–3 apply.
+
+That holds for changed-fields events. For **full-record** events, a field whose event is not newer than `sf_occurred_at` is skipped entirely, with no history row, because a stale snapshot does not show what that event changed. Some changes in between can be missed as a result (§7, "Full-record input").
+
+### Duplicates: three layers
+
+**Layer 1: the dedup table, checked first.**
+
+```
+processed_events
+  event_id     text primary key     -- Salesforce eventId (A15)
+  record_id    text
+  occurred_at  timestamptz
+  received_at  timestamptz          -- our clock; drives retention
+```
+
+Every webhook, including echoes and events the full-record filter turns into no-ops, does this **as the first statement of the transaction that applies it**:
+
+```
+INSERT INTO processed_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
+```
+
+- **1 row inserted:** new event. Apply it (§7) in the same transaction, commit, and then answer HTTP 200.
+- **0 rows inserted:** duplicate. Roll back, answer HTTP 200, and do nothing else. We answer 200 so Salesforce stops redelivering; a 4xx might make it retry.
+- **The transaction fails:** answer HTTP 5xx, so Salesforce redelivers and we try again from scratch.
+
+**Same transaction as the change: yes, it has to be.** Both split orders fail:
+
+| Order | Crash between the two steps | Result |
+|---|---|---|
+| Apply, commit, then mark as seen | Change applied, not marked | Redelivery applies it again: a second history row, and possibly a second correction |
+| Mark as seen, commit, then apply | Marked, not applied | Redelivery is skipped as a duplicate: **the edit is lost** |
+| Both in one transaction | Both happen or neither does | Redelivery is either skipped (both happened) or applied once (neither did) |
+
+**Two copies arriving at the same moment** are handled by the same statement. The second `INSERT` waits on the first transaction's unique-index entry. If the first commits, the second gets a conflict and is a no-op. If the first rolls back, the second inserts and applies.
+
+**Parked events (§7):** the dedup row is written in the transaction that parks the event, so a redelivery while it is parked is skipped.
+
+**Retention: 7 days.** A15 assumes redelivery stops within 72 hours, so 7 days is more than double that. Rows are partitioned by `received_at` day, and a partition older than 7 days is dropped whole, which is cheaper than deleting row by row.
+
+```
+events/day (A1):   60,000 sales edits + ≤ 40,000 echoes   ≤ 100,000
+7 days:            100,000 × 7                             =   700,000 rows
+size:              700,000 × ~150 bytes (row + index)      ≈ 105 MB
+worst days (A1):   (12 × 36,000) + (8 × 36,000) = 720,000/day
+                   × 7 = 5,040,000 rows × 150 B             ≈ 760 MB
+```
+
+That is small for Postgres. The retention period is set by how long Salesforce can redeliver, not by space.
+
+**Layer 2: history cannot hold the same edit twice, ever.** `field_history` has a unique constraint on `(source, origin_id, field)`. `origin_id` is the `eventId` for Salesforce edits and our save id for portal edits. History inserts use `ON CONFLICT DO NOTHING`. This covers what Layer 1 cannot:
+- **A redelivery after the 7-day dedup row is gone.** That includes your case: an old event arriving again after a newer one was applied. Its first arrival wrote one history row with `applied = false`. The second arrival hits the constraint, so it writes no new row, and because it is older than the winner it changes nothing else.
+- **A bug that bypasses Layer 1.**
+
+**Layer 3: a late echo can't write history.** Echoes never write their own history row (§7): a confirmed echo only sets `landed_at` on the portal edit's row. A duplicate echo that arrives after its in-flight row has ended, and after its dedup row has expired, matches nothing. It may only move `sf_value` forward if its `occurredAt` is newer than `sf_occurred_at` (it will not be, since the original already did that), and it creates no history row and queues nothing.
+
+### What a duplicate never does
+
+- Write a second history row: prevented by Layer 1, and by Layer 2 forever.
+- Move a field backwards: `value` and `sf_value` only change for a newer edit, by the §7 rules.
+- Trigger a second correction: a correction only fires when `value ≠ sf_value`, and a duplicate changes neither.
 
 ## 9. Loop prevention
 
