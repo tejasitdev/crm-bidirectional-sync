@@ -85,7 +85,7 @@ The rest of the schema (current record tables, ID mapping, webhook dedup) is TBD
 |---|---|
 | `id` | Row id |
 | `object_type`, `record_id` | The record this call will update |
-| `fields` | JSON map of field → latest value to send |
+| `fields` | JSON map of field → `{value, version}`. `version` is the `field_history` row id of the portal edit that set this value |
 | `status` | `pending` or `sending` |
 | `attempts`, `next_attempt_at` | Retry state; survives restarts |
 | `created_at`, `updated_at` | Server clock |
@@ -101,6 +101,19 @@ A record has at most one `pending` row, enforced by a unique index on `(object_t
 - The worker does not pick up R's `pending` row while R has a `sending` row. Otherwise two calls for R could race, and the older one could land last in Salesforce.
 - If the `sending` row fails and will be retried while a `pending` row exists, fold it into the `pending` row. Fields already in the `pending` row keep their value because they are newer. Fields only in the failed row are added. The failed row is then deleted. This way one call carries both, and nothing older overwrites anything newer.
 - On success, the `sending` row is deleted.
+
+**Staleness check before every send.** In the same transaction that moves a row from `pending` to `sending`, lock R and check each queued field:
+1. The current record table stores, for each field, the `field_history` id of its current value (schema TBD). Compare that id with the field's `version` in the row.
+2. If they match, the queued value is still current, so keep the field.
+3. If they differ, something newer won since we queued it, for example a sales edit applied by webhook or by the post-outage reconcile. Drop that field from the call. Nothing is lost: the portal edit is still in `field_history`.
+4. If every field was dropped, delete the row and make no call. That saves budget.
+5. Count the dropped fields as a metric. A sudden rise means many conflicts.
+
+"Current" means whatever the conflict rule (§7) decided when it applied the newer edit. The check does not decide winners, it only refuses to undo them.
+
+The check compares versions, not values, because of this sequence: portal sets city = Noida, sales sets Delhi, then sales sets Noida again. A value comparison would say the queued Noida is still current and send it. That is harmless but wasted, and it would come back as an echo webhook. A version comparison drops it correctly.
+
+**Gap it does not close:** a sales edit made in Salesforce after our check but before our call lands. Postgres has not seen that edit yet, so no local check can catch it. Closing it needs a conditional update from Salesforce ("only if unchanged since X"), or the conflict rule in §7 settling it when that edit's webhook arrives. This is still open.
 
 **Effect on the arithmetic:** the backlog is now bounded by the number of distinct records edited, not the number of edits. The 172,800 in §10 stays as the worst case, where every edit hits a different record.
 
@@ -151,22 +164,26 @@ Worst case: the portal runs at peak (8/s) for the full 6 hours, and repeat edits
 8 edits/s × 21,600 s = 172,800 pending calls (stored in Postgres)
 ```
 
-Realistic case: the portal averages about 3/s over a mixed 6-hour window.
+Typical case: the portal runs at its daily average. From A1, 100,000 edits/day × 40% from the portal = 40,000 portal edits over a 10-hour business day.
 
 ```
-3 × 21,600 = 64,800 pending calls
+40,000 ÷ 36,000 s ≈ 1.1 edits/s
+1.1 × 21,600 = 23,760 pending calls
 ```
+
+This is still derived from A1, not measured. An outage that runs partly overnight would leave a smaller backlog.
 
 ### Drain time
 
-New portal edits keep arriving at 8/s during the drain, so the backlog only gets the spare capacity.
+New portal edits keep arriving during the drain at the same rate as in that case, so the backlog only gets the spare capacity.
 
 ```
-spare rate = 80 − 8 = 72 calls/s
-worst case:  172,800 ÷ 72 = 2,400 s = 40 min
-realistic:    64,800 ÷ 72 =   900 s = 15 min
+worst case:  spare = 80 − 8   = 72 calls/s    172,800 ÷ 72   = 2,400 s = 40 min
+typical:     spare = 80 − 1.1 = 78.9 calls/s   23,760 ÷ 78.9 ≈   301 s ≈  5 min
 at full cap: 172,800 ÷ (100 − 8) = 172,800 ÷ 92 ≈ 1,878 s ≈ 31 min   (not used: gives up the headroom)
 ```
+
+Both figures ignore the merge rule (§4) and the staleness check (§4). Each of those can only make the backlog smaller.
 
 How the worst case depends on the portal's peak rate:
 
@@ -186,7 +203,7 @@ During the outage, 12/s × 21,600 s = 259,200 Salesforce edits produced no webho
 - With IDs only: 259,200 ÷ 72 = 3,600 s = 60 min of extra reads.
 - With no such query: a full re-read takes about 19 h (see A7).
 
-**Order:** read Salesforce's changes before sending our backlog. Otherwise a portal edit queued 5 hours ago could overwrite a newer sales edit that we have not seen yet.
+**Order:** read Salesforce's changes before sending our backlog. Reading them first is not enough on its own: it only puts the newer sales values into Postgres. The queue would still send the portal value it was holding. The staleness check in §4 is what stops that: before each call, every queued field is compared with the current value, and superseded fields are dropped. The reconcile gives the check something to compare against, and the check enforces it.
 
 ### Fast lane for new edits (depends on A10)
 
