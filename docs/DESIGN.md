@@ -122,7 +122,114 @@ We also read one record by `Id`. §7 and §9 already rely on that read, and it i
 
 ## 2. Systems, who calls whom, interfaces
 
-TBD
+```
+ Sales user                                          Finance / CS user
+     | uses                                                 | uses
+     v                                                      v
+ Salesforce CRM                                       Portal app (exists)
+ (their app, their database)                          save = record + history
+     |                                                  + outbox, one txn (§4)
+     |                                                      |
+ ====|============ public internet, HTTPS only ===========  |  ==========
+     |                                                      v
+     | (A) webhook, signed (A20)                 +---------------------+
+     +-------> [1] Webhook intake ---- writes -->|      Postgres       |
+     |             public, stateless             | inbound_events      |
+     |             holds: HMAC secret only       | processed_events    |
+     |                                           | outbox              |
+     |                                           | records, history    |
+     |                                           +---------------------+
+     |                                                  ^ reads/writes
+     |                                                  |
+     |                                           [2] Sync worker
+     |                                           private; holds the
+     |                                           Salesforce credentials
+     | (B) record API, ≤ 80 req/s incl. retries         |
+     <--------------------------------------------------+
+         upsert · update · read · query
+```
+
+### One service or two: two
+
+[1] **Webhook intake** and [2] **sync worker** are two processes from one codebase. They never call each other.
+
+- **Why two:** intake must keep answering in milliseconds while the worker is busy draining an outage backlog (§10) or applying a burst (§5). Intake is the only part exposed to the internet, and it holds no Salesforce credentials, so compromising it cannot write to Salesforce. The two also scale separately.
+- **What crosses the boundary:** one Postgres row per webhook, in `inbound_events`. It is the verified, deduplicated event, with status `new` (§5). Intake writes it; the worker reads it, applies it, and marks it `applied`. Nothing else crosses: no shared memory, no internal HTTP.
+- **Inside the worker:** apply workers can run as several instances, serialized per record (§5). The **outbound sender runs as exactly one active instance** (a Postgres advisory lock picks it), so a single token bucket enforces the 80/s cap (A4). Several senders would each need a share of the cap, and could exceed it together.
+- **Sender failover.** If the sender dies, its Postgres connection closes, the lock is freed, and a standby takes it. The headroom of 20/s (A4) only covers a *brief* overlap, a few stray calls. It cannot cover two live senders, which would be 80 + 80 = 160/s. So we make sure the old sender has stopped before the new one starts:
+  - The active sender runs a heartbeat query every 1 s. If the heartbeat fails, or takes more than 2 s, it **stops sending at once**, because it can no longer be sure it holds the lock.
+  - Postgres is set to drop a dead client connection within about 10 s (TCP keepalives), so the lock of a sender that lost its network is freed only after that sender has stopped itself.
+  - A new sender that takes the lock **waits 5 s before its first call**. That is longer than the old sender's 2 s stop rule.
+  - What is left is a sender frozen mid-call (a long pause) that sends a few calls before noticing. The headroom covers those, and any excess comes back as 429, which we handle anyway (A6).
+  - Failover costs about 10 s + 5 s = 15 s with no sending. Rows stay queued on disk, so nothing is lost, and it fits inside the 30 s target for most edits.
+- **The portal app** is the third writer, but it is not a sync component. Its save transaction writes the record, the history rows and the outbox row (§4). The outbox is the boundary between the portal and the worker.
+
+### Interface 1: our webhook endpoint (Salesforce → us)
+
+`POST /webhooks/salesforce`
+
+- **Headers:** `X-Signature` (HMAC-SHA256 of the raw body) and `X-Org-Id` (A20).
+- **Body:** the brief's sample, plus `portalId` and `customerId` (A18), with either `changedFields` or a full record (§7).
+
+| Code | When | Salesforce should |
+|---|---|---|
+| 200 | Stored, or a duplicate already stored (§5, §8) | Stop |
+| 400 | Malformed, missing fields, unknown object type, too big (§5) | Stop. We alert, since a retry will not fix it |
+| 401 | Bad signature or wrong org (§5) | Stop. **Risk:** if *our* secret is wrong (a bad deploy or rotation), every genuine webhook gets 401, Salesforce stops redelivering, and we lose every change without any error on our side. A 401 alert (§11) catches this, and recovery is the reconcile from the time of the first 401 (§10) |
+| 5xx | Our commit failed | Redeliver |
+
+We never answer 429. Store-first absorbs bursts (§5), so we never ask Salesforce to slow down.
+
+### Interface 2: the Salesforce calls we make (us → Salesforce)
+
+All of these go through the single sender's limiter, and all count against 80/s, including retries (A4).
+
+| Call | Used for | See |
+|---|---|---|
+| Upsert by `Portal_Id__c` | Portal creates; a retry cannot duplicate | §6, A16 |
+| Update by `Id` | Portal edits and corrections | §4, §7 |
+| Read by `Id` | Backstops: missing echo, timed-out call, early contact or edit | §6, §7, §9 |
+| Query "changed since T" | Post-outage reconcile | §10, A7 |
+| Query by email or name | Create fallback if upsert is refused | A16 |
+
+| Response | What we do |
+|---|---|
+| 2xx | Success: the row becomes `sent`, and `sf_id` is set on a create (§4, §6) |
+| 429 / 503 with Retry-After | Slow down and keep the row. The limiter pauses for Retry-After (A6) |
+| Other 4xx (validation) | Permanent: mark the row failed, alert, and its dependants wait (§6) |
+| Refused connection / other 5xx | Not landed: retry with backoff |
+| Timeout / dropped after send | Unknown: read, then resend at most once (§9) |
+
+### Interface 3: the portal save (portal user → portal)
+
+The brief's sample has no time and no versions. We add `baseVersions`; the time and the actor come from the server.
+
+```
+POST /records/Contact/{portalId}          (create: POST /records/Contact, no id)
+{
+  "changedFields": { "city": "Noida", "phone": "+919876543210" },
+  "baseVersions":  { "city": 1201,    "phone": 1187 }
+}
+```
+
+- **Actor:** the signed-in user from the session. An `editedBy` in the body is ignored.
+- **Time:** the server clock at commit (§7).
+- **`baseVersions`:** the version of each field as the form loaded it (§7, step 1).
+
+Response: **200** if at least one field was saved, **409** if every field was rejected. The body has the same shape either way:
+
+```
+{
+  "saved":    { "city":  { "version": 1240 } },
+  "rejected": { "phone": { "currentValue": "+91 98765 00000",
+                           "changedBy": "sales.user@client.example",
+                           "changedAt": "2026-11-02T11:30:04Z",
+                           "version": 1238 } },
+  "sync": "queued"
+}
+```
+
+The UI shows each rejected field with who changed it and when, and the user can save again from the new version (§7, step 3). `sync` tells the user the change is queued for Salesforce, not already there. Creates return the new `portalId`. 400 means our own validation failed; 401/403 mean an authentication problem.
 
 ## 3. Subproblems in build order
 
@@ -664,7 +771,14 @@ The only difference is who waits:
 
 ## 11. What we watch, and when we call someone
 
-TBD
+TBD: the three headline numbers.
+
+### Alerts already required by other sections
+
+- **Webhook 401s (§2, §5).** A wrong HMAC secret on our side makes *every* webhook fail. Salesforce then stops sending, and nothing else on our side errors, so this is silent loss.
+  - **Page** if more than 5 webhooks get 401 within 1 minute, or if 401s exceed 1% of webhooks over 5 minutes.
+  - **Also page** if no webhook has been accepted (200) for 15 minutes during business hours. That catches total silence, whatever the cause.
+  - **Recovery:** fix the secret, then run the inbound reconcile (§10) from the time of the first 401, exactly as after an outage.
 
 ## 12. Out of scope this weekend
 
