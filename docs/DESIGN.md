@@ -788,14 +788,48 @@ The only difference is who waits:
 
 ## 11. What we watch, and when we call someone
 
-TBD: the three headline numbers.
+**Page** means the on-call engineer is called now. **Ticket** means someone looks at it on the next business day.
 
-### Alerts already required by other sections
+### The three numbers
 
-- **Webhook 401s (§2, §5).** A wrong HMAC secret on our side makes *every* webhook fail. Salesforce then stops sending, and nothing else on our side errors, so this is silent loss.
-  - **Page** if more than 5 webhooks get 401 within 1 minute, or if 401s exceed 1% of webhooks over 5 minutes.
-  - **Also page** if no webhook has been accepted (200) for 15 minutes during business hours. That catches total silence, whatever the cause.
-  - **Recovery:** fix the secret, then run the inbound reconcile (§10) from the time of the first 401, exactly as after an outage.
+**1. Outbound lag: the age of the oldest `pending` outbox row created while Salesforce was reachable.**
+- **Page** if it is over **30 s for 5 minutes**.
+- *Rows excluded:*
+  - Rows blocked behind a permanently failed dependency (§6) would stay old forever and page forever. Those have their own alert (secondary list).
+  - Rows created *during* an outage are the planned backlog (§10). A drain is expected to take up to 40 minutes, so counting them would page on every recovery. We count only rows created after Salesforce came back. That makes this the A10 check: new edits during a drain must still go out within 30 s. The drain has its own alert.
+- *"Reachable"* means the sender has had a successful call in the last 60 s.
+- It catches: a dead or stuck sender (including a failover that never completes, §2), a limiter set wrong, or a fast lane that is not working.
+
+**2. Inbound lag: the age of the oldest unapplied event in `inbound_events`, measured from our `received_at`.**
+- **Page** if it is over **30 s for 2 minutes**.
+- **Ticket** at over 30 s for any length of time, because a large mass update (§5) can briefly cross 30 s without anything being broken.
+- *Parked events (§7)* count. They decide within 15 s, so a parked event over 30 s means something is wrong.
+- *An event that fails every time it is applied* stays the oldest and pages, which is what we want: one bad event must not hold back the record it belongs to unnoticed.
+- *Limit:* this measures our delay only. Salesforce's own delivery delay before `received_at` is invisible to us. A large gap between `occurredAt` and `received_at` shows up under clock drift instead.
+
+**3. Webhook acceptance: the share of webhooks answered 200.**
+- **Page** if more than 5 webhooks get 401 within 1 minute, or if 401s exceed 1% of webhooks over 5 minutes. A wrong HMAC secret on our side makes *every* webhook fail. Salesforce then stops sending and nothing else on our side errors (§2, §5), so this is silent loss.
+- **Also page** if no webhook has been accepted for 15 minutes during business hours. That catches total silence, whatever the cause.
+- **Recovery:** fix the cause, then run the inbound reconcile (§10) from the time of the first failure, exactly as after an outage.
+
+Numbers 1 and 2 cover the 30 s target in each direction, and number 3 covers the inbound path going quiet. None of the three catches **Postgres and Salesforce quietly disagreeing**, so the first secondary alert below also pages.
+
+### Secondary list
+
+| Metric | Threshold | Action | Why |
+|---|---|---|---|
+| Fields where `value ≠ sf_value` with nothing queued or in flight | Any, for over 5 min | **Page** | The two sides disagree and nothing is going to fix it. This is silent divergence (§7) |
+| Corrections cap hit (more than 3 per field per hour) | Any | **Page** in business hours | Unknown automation is fighting us. Corrections have stopped for that field (§7) |
+| Daily API usage against the allowance (A11) | 50% / 80% | Ticket / **Page** | At 80% a reconcile could run out of calls |
+| Drain progress after recovery | Projected drain over 60 min, or the backlog not shrinking for 10 min | **Page** | The design expects 40 min worst case (§10) |
+| Permanently failed outbox rows (Salesforce 4xx) | Any | Ticket | Dependants are blocked (§6). The portal shows "not synced" |
+| Clock offset from Salesforce's `Date` header | Over ε = 2 s for 10 min | Ticket | §7's ε comparison is no longer safe (A12) |
+| Events dated more than 5 min in the future | Any | Ticket | Salesforce clock fault. We compare on `received_at` (§5) |
+| 429 responses | Sustained for over 5 min | Ticket | The limiter is set wrong, or the allowance is shared with another integration (A4, A11) |
+| Stale fields dropped at send (§4) | 10× the normal rate | Ticket | Many conflicts; check what the users are doing |
+| Webhook 400s | Over 0.1% | Ticket | Salesforce changed the payload, and those events are lost (§5) |
+| Lost echoes (backstop reads, §7) | Over 1% of writes | Ticket | A13 does not hold. It also costs API calls |
+| No sender holding the lock | Over 30 s | Covered by number 1 | — |
 
 ## 12. Out of scope this weekend
 
