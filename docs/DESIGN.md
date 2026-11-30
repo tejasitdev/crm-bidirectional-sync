@@ -111,6 +111,10 @@ We also read one record by `Id`. §7 and §9 already rely on that read, and it i
 
 ### Webhook delivery
 
+**A20. Salesforce signs each webhook with HMAC-SHA256 over the raw body, using a secret shared with us, and sends the signature and our org id in headers.**
+- *Question:* how are the client's webhooks authenticated? Can they sign them, or present a client certificate?
+- *If they cannot sign:* we require mutual TLS with Salesforce's client certificate, check the `OrganizationId` in the payload, and allow only Salesforce's published IP ranges. Each of these is weaker on its own than a signature, so we use all three together.
+
 **A15. A redelivered webhook carries the same `eventId` as the original, and Salesforce stops redelivering an event within 72 hours.**
 - *Question:* is `eventId` stable across redeliveries? What is the longest gap between two deliveries of one event?
 - *If `eventId` changes on redelivery:* we dedup on a content key instead: `(recordId, occurredAt, changedBy, hash of changedFields)`. Two genuinely different edits with all four equal are practically impossible.
@@ -178,7 +182,8 @@ One row per field per edit, from either side. What happened (value, actor, times
 | `old_value`, `new_value` | Before and after, as we saw them |
 | `actor` | Salesforce: `changedBy` from the webhook. Portal: the signed-in user from the session, not from the request body |
 | `source` | `salesforce` or `portal` |
-| `occurred_at` | Salesforce: `occurredAt`. Portal: server clock at save |
+| `occurred_at` | Salesforce: `occurredAt` as reported. Portal: server clock at save |
+| `ordered_at` | The time used for comparisons. Equal to `occurred_at`, except for a Salesforce event dated more than 5 min in our future, where it is our `received_at` (§5) |
 | `recorded_at` | Server clock when we wrote the row |
 | `origin_id` | Salesforce `eventId`, or our id for the portal save |
 | `applied` | Whether this edit became the current value (false for an older edit that arrived late). Empty while parked |
@@ -188,7 +193,74 @@ A portal save writes the record, its `field_history` rows, and the `outbox` merg
 
 ## 5. Inbound path (webhook → Postgres)
 
-TBD
+Two steps, both ours, joined by one Postgres table, `inbound_events`:
+1. **Intake** (the HTTPS endpoint) authenticates and checks the webhook, stores it, and answers.
+2. **Apply** (a worker) runs the rules in §6–§8 against each stored event.
+
+Intake never calls Salesforce, so a slow Salesforce cannot slow it.
+
+**How this fits the brief.** The brief says:
+
+> "Our endpoint has to accept it, check it, and apply it before anything is stored."
+
+Storing first can look like it contradicts that. We read "stored" as **stored into the portal's copy of the data**: the customer and contact records and their history. On that reading:
+- **Every check runs before anything is written:** signature, org, size, required fields, object type, field names. A webhook that fails a check leaves no trace except a counter.
+- What intake writes is the **verified message itself**, plus its dedup row. That is part of accepting it, so that a 200 is a promise we can keep.
+- **No record or history row changes until the apply step,** which runs the §6–§8 rules in one transaction.
+
+*Question:* does the client mean no persistence at all before apply? If so, we apply inline in the request. We would lose the burst protection described below, and during a mass update Salesforce would see slow responses and redeliver.
+
+### Is it really from Salesforce?
+
+- HTTPS only.
+- We verify the **HMAC-SHA256 signature over the raw body bytes**, before parsing anything, with a constant-time comparison (A20). During a secret rotation we accept either the old or the new secret.
+- The org id header must be the client's org.
+- Failure: **401**, nothing stored, and the failure is counted (§11).
+- We do not add a timestamp freshness window. A replayed genuine event is harmless: it is a duplicate within 7 days (§8, Layer 1), and after that it cannot write history (§8, Layer 2) or move a value backwards (§7). A freshness window would also risk rejecting a legitimate late redelivery.
+
+### Checks before anything is stored
+
+In this order, and any failure answers **400**, stores nothing, and is counted (§11):
+1. Body at most 1 MB. A record has 6 fields, so anything bigger is wrong.
+2. Signature (above), then parse the JSON.
+3. Required fields are present: `eventId`, `recordId`, `objectType`, `occurredAt`, `changedBy`, and `changedFields` or a full record.
+4. `objectType` is Account or Contact (A17).
+5. `occurredAt` parses as a valid time. A future value is **not** rejected; see below.
+6. Field names: we keep only the fields in scope (customer name, status, owner; contact full name, phone, email, city, owner, customer), plus `portalId` and `customerId` (A18). Unknown fields are dropped and counted, but they do not reject the event.
+
+We do **not** validate field *formats*, such as email syntax. Salesforce is a source of truth for its own users' data, so a value it accepted is stored as is.
+
+A 400 will not get better if Salesforce retries it, so a rise in 400s raises an alert (§11) rather than waiting for redelivery.
+
+**`occurredAt` in the future.** If `occurredAt` is more than 5 minutes after our `received_at`, the event is still accepted. The signature is valid, so it is a real sales edit; Salesforce's clock is just off. Rejecting it would lose that edit.
+- We store it, and **alert** (clock drift, A12).
+- For every §7 and §8 comparison we use **`ordered_at` = our `received_at`**. A far-future time would otherwise win every later comparison, and nothing could ever replace that value.
+- **History keeps the original timestamp.** `field_history.occurred_at` is what Salesforce reported. `ordered_at` sits beside it, and is the same as `occurred_at` for every normal event.
+- The per-field `occurred_at` and `sf_occurred_at` (§7) hold `ordered_at`.
+- 5 minutes is well above ε (A12), so normal drift never triggers this.
+
+### When we answer 200
+
+**After the intake transaction commits, not after the event is applied.** The intake transaction:
+1. inserts into `processed_events` with `ON CONFLICT DO NOTHING` (§8, Layer 1). A conflict means a duplicate: roll back and answer **200**.
+2. inserts the event into `inbound_events`, with status `new`;
+3. commits, then answers **200**.
+
+If the commit fails, we answer **5xx** and Salesforce redelivers. A 200 therefore means the event is safely on disk. It does not mean the event is applied yet.
+
+### Bulk updates: store first, apply later, always
+
+A mass update of 50,000 contacts can send 50,000 webhooks within a minute. If we applied them inline, each request would hold record locks and run §7 while Salesforce waited. Under a burst, responses would slow, Salesforce would time out and redeliver, and the redeliveries would add more load.
+
+So **every** webhook takes the store-first path, not only during bursts. One code path is easier to test than a normal mode and a burst mode.
+
+- **Intake cost** is one signature check and two small inserts, a few milliseconds. Postgres takes thousands of these a second, so a burst queues in `inbound_events`, not in Salesforce's retries.
+- **Apply workers** take `new` events, serialized **per record** (events are partitioned by a hash of `recordId`), and run in parallel across records. Applying an event and marking it `applied` happen in **one transaction**, so a crash re-applies nothing and loses nothing.
+- **Ordering within a record** does not need to be perfect. §7 and §8 already handle out-of-order events. Workers take events oldest `occurredAt` first only to reduce history marked `applied = false`.
+- **Throughput (an estimate, to be measured):** about 2 ms per apply × 8 workers ≈ 4,000 events/s. A 50,000-event burst would clear in about 12.5 s. A normal peak of 12/s is 0.3% of that.
+- **Lag is the number to watch:** the age of the oldest `new` event (§11). Normally it is under a second. If a burst pushes it past 30 s, that is a breach of the sync target, and we alert.
+- **Backstop reads during a burst** (contact before customer, edit before create, §6) are combined: one read per unknown Salesforce `Id`, however many events wait on it. They go through the same rate limiter as everything else (§4).
+- **Parked events (§7)** stay in `inbound_events` until their echo or backstop decides them.
 
 ## 6. Outbound path (portal edit → Salesforce)
 
@@ -422,27 +494,32 @@ processed_events
   received_at  timestamptz          -- our clock; drives retention
 ```
 
-Every webhook, including echoes and events the full-record filter turns into no-ops, does this **as the first statement of the transaction that applies it**:
+Every webhook, including echoes and events the full-record filter turns into no-ops, does this **as the first statement of the intake transaction that stores it** (§5):
 
 ```
 INSERT INTO processed_events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING
 ```
 
-- **1 row inserted:** new event. Apply it (§7) in the same transaction, commit, and then answer HTTP 200.
+- **1 row inserted:** new event. Store it in `inbound_events` in the same transaction, commit, and then answer HTTP 200. An apply worker applies it later (§5).
 - **0 rows inserted:** duplicate. Roll back, answer HTTP 200, and do nothing else. We answer 200 so Salesforce stops redelivering; a 4xx might make it retry.
 - **The transaction fails:** answer HTTP 5xx, so Salesforce redelivers and we try again from scratch.
 
-**Same transaction as the change: yes, it has to be.** Both split orders fail:
+**Marking as seen must be atomic with something durable.** A naive split fails either way:
 
 | Order | Crash between the two steps | Result |
 |---|---|---|
 | Apply, commit, then mark as seen | Change applied, not marked | Redelivery applies it again: a second history row, and possibly a second correction |
 | Mark as seen, commit, then apply | Marked, not applied | Redelivery is skipped as a duplicate: **the edit is lost** |
-| Both in one transaction | Both happen or neither does | Redelivery is either skipped (both happened) or applied once (neither did) |
 
-**Two copies arriving at the same moment** are handled by the same statement. The second `INSERT` waits on the first transaction's unique-index entry. If the first commits, the second gets a conflict and is a no-op. If the first rolls back, the second inserts and applies.
+With store-first (§5) there are **two transactions, each atomic**:
+1. **Intake:** mark as seen + store the event. Either both happen or neither does, so a marked event is always on disk to be applied, and nothing is lost.
+2. **Apply:** apply the change + set the stored event to `applied`. Either both happen or neither does, so a crash leads to a retry of the stored event, never a second application.
 
-**Parked events (§7):** the dedup row is written in the transaction that parks the event, so a redelivery while it is parked is skipped.
+This gives the same guarantee as one transaction covering everything, without holding record locks while Salesforce waits for our answer. (An earlier draft did the dedup in the apply transaction. §5's bulk handling changed that.)
+
+**Two copies arriving at the same moment** are handled by the same statement. The second `INSERT` waits on the first transaction's unique-index entry. If the first commits, the second gets a conflict and is a no-op. If the first rolls back, the second inserts and stores the event.
+
+**Parked events (§7):** the dedup row was written at intake, so a redelivery while the event is parked is skipped.
 
 **Retention: 7 days.** A15 assumes redelivery stops within 72 hours, so 7 days is more than double that. Rows are partitioned by `received_at` day, and a partition older than 7 days is dropped whole, which is cheaper than deleting row by row.
 
