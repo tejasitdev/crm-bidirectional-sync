@@ -962,7 +962,6 @@ Numbers 1 and 2 cover the 30 s target in each direction, and number 3 covers the
   5. **Resume apply.** The queued webhooks overlap the snapshot, and §7 and §8 handle that, because `sf_occurred_at` comes from the snapshot.
   6. **Open portal edits and start the sender.**
   - *Size:* about 5,000,000 × 4 fields ≈ 20,000,000 baseline history rows.
-- **Duplicate detection across sides (A19).** The same customer or contact created in both systems at about the same time becomes two records on both sides. We record it as a known gap and an open question. Catching it needs a matching rule, a review queue and merges, and merges need deletes.
 - **History retention.** `field_history` grows forever: about 100,000 edits/day ≈ 36,500,000 rows a year, on top of the baseline. We would partition it by month. How long to keep it is the client's call, and so is erasure on request, which needs deletes.
 - **The batch endpoint (A5).** It is not used. If it exists, it is the first optimisation: the drain would drop from 40 minutes to seconds.
 - **Field ownership (A14).** It is designed as an alternative tie rule, not built.
