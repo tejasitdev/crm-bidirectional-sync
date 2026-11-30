@@ -1,6 +1,6 @@
 # Two-way sync of customers and contacts: Salesforce ↔ portal
 
-Status: draft. Sections marked TBD are not written yet.
+Status: draft for review. All sections are written. The open questions are in §1.
 
 ## 1. Assumptions and open questions
 
@@ -21,7 +21,7 @@ Each assumption has the question we would ask the client and what changes if the
 
 **A3. Bulk updates (Data Loader, mass edit) are outside the peak figure.**
 - *Question:* do bulk updates fire one webhook per record?
-- *If they do:* a 50,000-record update is a spike of a size we have not planned for. Inbound processing then needs its own queue so that it does not delay portal edits.
+- *If they do:* a 50,000-record update is a large spike. The store-first inbound path (§5) absorbs it. Our estimate is about 12.5 s to apply 50,000, which has to be measured.
 
 ### API limits
 
@@ -120,6 +120,29 @@ We also read one record by `Id`. §7 and §9 already rely on that read, and it i
 - *If `eventId` changes on redelivery:* we dedup on a content key instead: `(recordId, occurredAt, changedBy, hash of changedFields)`. Two genuinely different edits with all four equal are practically impossible.
 - *If redelivery can come later than 72 hours:* we lengthen the dedup retention in §8 to match. The history guard in §8 stops duplicate history rows either way.
 
+### Questions the brief names explicitly
+
+**A21. A webhook carries only the changed fields, as in the brief's sample.**
+- *Question:* changed fields only, or the full record?
+- *If it carries the full record:* the §7 full-record filter applies. A field counts as an edit only if the event is newer than `sf_occurred_at` and the value differs from `sf_value`. A create event always counts as a changed-fields event (§6). The design works either way. The cost of full records is in §7: out-of-order events can lose changes in between or name the wrong actor. That is a reason to ask for changed fields only.
+
+**A22. A portal edit's time and actor come from our server, never from the request.** This answers the brief's "what do we trust for order on a portal edit".
+- *Time:* the server clock at commit (`occurred_at`, §7). A browser clock can be wrong or set by the user.
+- *Order between portal saves* does not use time at all. Saves lock the record and commit one at a time, and history ids come from a sequence (§7). Time matters only against a webhook, and then only beyond ε (A12, A14).
+- *Actor:* the signed-in user from the session. An `editedBy` in the body (as in the brief's sample) is ignored (§2, Interface 3).
+- *Question:* does the portal have server-side sessions we can trust for identity? We assume it does.
+
+**A23. When two portal users edit the same field, the later save is rejected for that field if its form did not show the earlier save.**
+- *What the second user sees:* the field rejected, with the current value, who changed it and when (409, or 200 if other fields saved; §2 Interface 3). They can save again from the new version.
+- *What we send Salesforce:* only the saved value. The outbox merge (§4) means Salesforce gets one call carrying the winner. The rejected value is never sent.
+- If the second user's form had already loaded the first save, nothing is rejected: the second save is a deliberate change and wins (§7 step 1).
+- *Question:* would the client rather have silent last-save-wins for portal users?
+- *If yes:* step 3 of §7 changes for portal-vs-portal only. The cost is overwriting a colleague's fix without warning.
+
+**A24. On day one the portal's existing records can be linked to Salesforce's 5,000,000 records.** The outline is in §12.
+- *Question:* do the portal's records already store the Salesforce `Id`? If they disagree with Salesforce on day one, which side wins?
+- *If they don't store it:* linking falls back to matching by email and name with a manual review queue, which is a project of its own.
+
 ## 2. Systems, who calls whom, interfaces
 
 ```
@@ -175,7 +198,7 @@ We also read one record by `Id`. §7 and §9 already rely on that read, and it i
 |---|---|---|
 | 200 | Stored, or a duplicate already stored (§5, §8) | Stop |
 | 400 | Malformed, missing fields, unknown object type, too big (§5) | Stop. We alert, since a retry will not fix it |
-| 401 | Bad signature or wrong org (§5) | Stop. **Risk:** if *our* secret is wrong (a bad deploy or rotation), every genuine webhook gets 401, Salesforce stops redelivering, and we lose every change without any error on our side. A 401 alert (§11) catches this, and recovery is the reconcile from the time of the first 401 (§10) |
+| 401 | Bad signature or wrong org (§5) | Stop. **Risk:** if *our* secret is wrong (a bad deploy or rotation), every genuine webhook gets 401, Salesforce stops redelivering, and no error appears on our side. A 401 alert (§11) catches it. The 15-minute reconcile (§10) keeps pulling changes through the API meanwhile, so we are delayed, not lossy |
 | 5xx | Our commit failed | Redeliver |
 
 We never answer 429. Store-first absorbs bursts (§5), so we never ask Salesforce to slow down.
@@ -254,7 +277,18 @@ The UI shows each rejected field with who changed it and when, and the user can 
 
 ## 4. Data we store
 
-The rest of the schema (current record tables, ID mapping, webhook dedup) is TBD. Two tables are fixed now, and they are kept separate on purpose. The **queue** holds what Salesforce still needs to receive, and it merges. The **history log** holds every edit that ever happened, and it never merges or deletes.
+All tables, and where each is defined:
+
+| Table | Holds | Defined in |
+|---|---|---|
+| customers, contacts | `portal_id`, `sf_id`, and per field: `value`, `version`, `occurred_at`/`ordered_at`, `source`, `sf_value`, `sf_occurred_at` | §6, §7 |
+| `outbox` | What Salesforce still needs to receive | below |
+| `field_history` | Every edit, from either side | below |
+| `inbound_events` | Verified webhooks and reconcile results waiting to be applied | §5 |
+| `processed_events` | Dedup keys, 7 days | §8 |
+| `sync_state` | `reconciled_through`, outage start and end | §10 |
+
+The outbox and the history log are kept separate on purpose. The **queue** holds what Salesforce still needs to receive, and it merges. The **history log** holds every edit that ever happened, and it never merges or deletes.
 
 ### Outbound queue: `outbox`
 
@@ -282,7 +316,7 @@ A record has at most one `pending` row, enforced by a unique index on `(object_t
 - On HTTP success the row becomes `sent`. It is deleted when its echo is matched, or after the 15 s backstop read (§7).
 
 **Staleness check before every send.** In the same transaction that moves a row from `pending` to `sending`, lock R and check each queued field. That transaction **commits before the HTTP call starts**, so the exact payload is on disk before Salesforce can echo it. The echo can arrive before the call returns.
-1. The current record table stores, for each field, the `field_history` id of its current value (schema TBD). Compare that id with the field's `version` in the row.
+1. The current record table stores, for each field, the `field_history` id of its current value (§7). Compare that id with the field's `version` in the row.
 2. If they match, the queued value is still current, so keep the field.
 3. If they differ, something newer won since we queued it, for example a sales edit applied by webhook or by the post-outage reconcile. Drop that field from the call. Nothing is lost: the portal edit is still in `field_history`.
 4. If every field was dropped, delete the row and make no call. That saves budget.
@@ -476,7 +510,7 @@ Edits to different fields never conflict. Each field is decided on its own, so f
 
 ### What we store per field
 
-On the current record (the rest of the schema is still TBD):
+On the current record:
 
 | Field | Meaning |
 |---|---|
@@ -757,9 +791,43 @@ How the worst case depends on the portal's peak rate:
 
 During the outage, 12/s × 21,600 s = 259,200 Salesforce edits produced no webhook.
 
-- With A7 as assumed (values returned, 2,000 per page): 259,200 ÷ 2,000 ≈ 130 calls. At 72/s that takes about 2 s. This is an upper bound, because many edits hit the same records.
+- With A7 as assumed (values returned, 2,000 per page): 259,200 ÷ 2,000 ≈ 130 calls, or about 152 with the 1 h margin (below). At 72/s that takes about 2 s. This is an upper bound, because many edits hit the same records.
 - With IDs only: 259,200 ÷ 72 = 3,600 s = 60 min of extra reads.
 - With no such query: a full re-read takes about 19 h (see A7).
+
+### Detecting the outage, and choosing T
+
+**Stored state.** A `sync_state` row per object type holds:
+
+| Column | Clock | Meaning |
+|---|---|---|
+| `reconciled_through` | Salesforce | Every Salesforce change before this time is in Postgres |
+| `sf_down_since` | Ours | When the sender's circuit opened. Empty while Salesforce is up |
+| `sf_up_since` | Ours | When the last outage ended. Used for the §11 outbound-lag exclusion |
+
+**Outage start.** The sender opens its circuit when **every call fails for 30 s** (refused connections, 5xx, or timeouts; not 4xx or 429). `sf_down_since` is the time of the first of those failures. The sender stops making calls; rows stay queued.
+
+**Outage end.** While the circuit is open, the sender makes **one probe read every 30 s**. The first success sets `sf_up_since` and clears `sf_down_since`. Then come the reconcile and then the drain, in that order (below).
+
+**T does not come from `sf_down_since`.** Webhooks can stop before API calls start failing: Salesforce's outbound delivery can fail on its own, our secret can be wrong (§11), or the network can break in one direction only. An outage we detect at 10:30 may have cost us webhooks from 10:05. So T comes from a watermark that only a successful read can move:
+
+```
+T = reconciled_through − 1 h
+```
+
+- **`reconciled_through` is moved only by a completed reconcile run,** never by webhooks. It is set to Salesforce's time when that run's query *started* (from the response `Date` header), minus ε. A change made during the run is caught by the next run, or by its webhook.
+- **The 1 h margin** covers changes that commit in Salesforce slightly after their `LastModifiedDate`, and the 1-second resolution of `Date`. Overlap is cheap: the full-record filter (§7) turns already-known fields into no-ops, so extra pages cost only calls.
+- **The reconcile also runs every 15 minutes**, outage or not. A silent webhook stop is then caught within about 15 minutes, whatever its cause and whether or not we detected it. That includes the wrong-secret case (§11), which becomes delayed rather than lost.
+- Reconcile results enter `inbound_events` as full-record events (source `reconcile`), so they go through the same apply path and rules as webhooks (§5, §7).
+
+**Cost (A7 as assumed, 2,000 records per page):**
+
+```
+periodic run, peak:   window 15 min + 1 h = 75 min × 12 edits/s = 54,000 changes
+                      54,000 ÷ 2,000 = 27 calls per run (upper bound)
+                      27 × 96 runs/day ≈ 2,600 calls/day ≈ 0.5% of A11's 500,000
+after a 6 h outage:   (6 h + 1 h) × 12/s = 302,400 changes ÷ 2,000 ≈ 152 calls
+```
 
 **Order:** read Salesforce's changes before sending our backlog. Reading them first is not enough on its own: it only puts the newer sales values into Postgres. The queue would still send the portal value it was holding. The staleness check in §4 is what stops that: before each call, every queued field is compared with the current value, and superseded fields are dropped. The reconcile gives the check something to compare against, and the check enforces it.
 
@@ -810,7 +878,7 @@ The only difference is who waits:
 **3. Webhook acceptance: the share of webhooks answered 200.**
 - **Page** if more than 5 webhooks get 401 within 1 minute, or if 401s exceed 1% of webhooks over 5 minutes. A wrong HMAC secret on our side makes *every* webhook fail. Salesforce then stops sending and nothing else on our side errors (§2, §5), so this is silent loss.
 - **Also page** if no webhook has been accepted for 15 minutes during business hours. That catches total silence, whatever the cause.
-- **Recovery:** fix the cause, then run the inbound reconcile (§10) from the time of the first failure, exactly as after an outage.
+- **Recovery:** fix the cause. The 15-minute reconcile (§10) reads Salesforce through the API, not through webhooks, so it has kept pulling changes in meanwhile. The failure makes us up to about 15 minutes stale; it does not lose changes.
 
 Numbers 1 and 2 cover the 30 s target in each direction, and number 3 covers the inbound path going quiet. None of the three catches **Postgres and Salesforce quietly disagreeing**, so the first secondary alert below also pages.
 
@@ -838,4 +906,19 @@ Numbers 1 and 2 cover the 30 s target in each direction, and number 3 covers the
 **Left out by us:**
 - **Duplicate detection across sides (A19).** The same customer or contact created in both systems at about the same time becomes two records on both sides. We record it as a known gap and an open question. Catching it needs a matching rule, a review queue and merges, and merges need deletes.
 
-(More to add as the remaining sections are written.)
+- **The initial load: linking the 5,000,000 existing records on day one (A24).** The design assumes every record already has a `portal_id` ↔ `sf_id` link and per-field state. Getting there is a one-off project. Outline:
+  1. **Start intake first,** with apply paused. Webhooks arriving during the load are stored in `inbound_events` (§5), so nothing is lost while we copy.
+  2. **Snapshot Salesforce** with the "changed since" query from the beginning of time: 5,000,000 ÷ 2,000 = 2,500 calls, about 35 s of API time at 72/s, and 0.5% of A11. Salesforce's bulk export would be gentler, but it is another API we have not assumed. Set `reconciled_through` to the snapshot's start, minus ε (§10).
+  3. **Link:** if the portal's rows already hold the Salesforce `Id`, link them directly. Otherwise match contacts by email and customers by name. Anything unmatched or ambiguous goes to a person, never to an automatic merge (A19).
+  4. **Seed state:** `sf_value` and `sf_occurred_at` come from the snapshot. Where the portal and Salesforce disagree on day one, the client decides which side wins (A24). Each field gets one baseline history row: source `initial_load`, with the actor and time of Salesforce's last modification.
+  5. **Resume apply.** The queued webhooks overlap the snapshot, and §7 and §8 handle that, because `sf_occurred_at` comes from the snapshot.
+  6. **Open portal edits and start the sender.**
+  - *Size:* about 5,000,000 × 4 fields ≈ 20,000,000 baseline history rows.
+- **Duplicate detection across sides (A19).** The same customer or contact created in both systems at about the same time becomes two records on both sides. We record it as a known gap and an open question. Catching it needs a matching rule, a review queue and merges, and merges need deletes.
+- **History retention.** `field_history` grows forever: about 100,000 edits/day ≈ 36,500,000 rows a year, on top of the baseline. We would partition it by month. How long to keep it is the client's call, and so is erasure on request, which needs deletes.
+- **The batch endpoint (A5).** It is not used. If it exists, it is the first optimisation: the drain would drop from 40 minutes to seconds.
+- **Field ownership (A14).** It is designed as an alternative tie rule, not built.
+- **The fast lane (§10)** is designed, but built only if the client confirms A10.
+- **New Salesforce fields.** Fields outside the brief's list are dropped at intake (§5). Adding a field means a code change and a backfill.
+- **Portal screens** for rejected fields and "not synced" records. The API returns everything they need (§2), and the brief excludes a UI.
+- **Operational tooling:** secret rotation, replaying failed rows, a dashboard. The alerts are defined (§11); the tools are not.
