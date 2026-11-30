@@ -1,6 +1,6 @@
 # Two-way sync of customers and contacts: Salesforce ↔ portal
 
-Status: draft for review. All sections are written. The open questions are in §1.
+Status: final for review. The open questions are in §1.
 
 ## Summary
 
@@ -91,7 +91,7 @@ Each assumption has the question we would ask the client and what changes if the
 **A7. Salesforce offers a "records changed since T" query that returns field values, 2,000 records per page.**
 - *Question:* does this query exist? Does it return values or only IDs? Does it include who changed what?
 - *If it returns IDs only:* every changed record costs one extra read. That is up to 259,200 calls, about 60 minutes.
-- *If it does not exist at all:* we cannot tell which records changed. Recovery then means re-reading all 5,000,000 records: 5,000,000 ÷ 72 ≈ 69,400 s ≈ **19 hours**. Without that, missed Salesforce edits stay lost until someone edits the record again. (An earlier draft of these numbers assumed we could always list the changed IDs. That was wrong.)
+- *If it does not exist at all:* we cannot tell which records changed. Recovery then means re-reading all 5,000,000 records: 5,000,000 ÷ 72 ≈ 69,400 s ≈ **19 hours**. Without that, missed Salesforce edits stay lost until someone edits the record again.
 
 **A8. The query returns only the current state, not each intermediate edit.**
 - *Question:* can we read Salesforce field history through the API?
@@ -718,7 +718,7 @@ With store-first (§5) there are **two transactions, each atomic**:
 1. **Intake:** mark as seen + store the event. Either both happen or neither does, so a marked event is always on disk to be applied, and nothing is lost.
 2. **Apply:** apply the change + set the stored event to `applied`. Either both happen or neither does, so a crash leads to a retry of the stored event, never a second application.
 
-This gives the same guarantee as one transaction covering everything, without holding record locks while Salesforce waits for our answer. (An earlier draft did the dedup in the apply transaction. §5's bulk handling changed that.)
+This gives the same guarantee as one transaction covering everything, without holding record locks while Salesforce waits for our answer.
 
 **Two copies arriving at the same moment** are handled by the same statement. The second `INSERT` waits on the first transaction's unique-index entry. If the first commits, the second gets a conflict and is a no-op. If the first rolls back, the second inserts and stores the event.
 
