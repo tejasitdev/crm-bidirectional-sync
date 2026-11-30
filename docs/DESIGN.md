@@ -77,7 +77,7 @@ Each assumption has the question we would ask the client and what changes if the
 - *Question:* does automation run as our integration user or as a separate automation user? Can an echo be lost?
 - *If automation runs as another user:* we add that user to the echo match in §7. *If echoes can be lost:* the 15 s backstop read in §7 covers it, at one extra call per lost echo.
 
-**A14. When two edits on opposite sides did not see each other and are within ε, Salesforce wins.**
+**A14. When a Salesforce edit did not see the portal value it competes with, and the two are within ε, Salesforce wins.** This is the only case where we compare clocks. A portal save that did not see the current value is rejected (§7), so it never reaches a clock comparison.
 - *Why:* a tie then never forces a correction write, so sales users do not see their value flip.
 - *Question:* should some fields belong to one side instead? For example, finance could own the billing city and sales the phone.
 - *If yes:* a per-field owner replaces this tie rule. The rest of §7 is unchanged.
@@ -197,13 +197,29 @@ If W is a portal edit **in flight with no echo yet**, we cannot answer step 1. W
 
 **Step 2: if E saw W, E wins.**
 
-**Step 3: if neither saw the other, the edits are concurrent.**
-- *Portal vs portal:* reject the stale field in the later save. That user sees "changed by X at T", and can review and save again. We do not silently overwrite a colleague.
-- *Salesforce vs portal:* compare the two timestamps across clocks. The later one wins **only if it is later by more than ε = 2 s** (A12). Within ε we cannot tell the order, so **Salesforce wins** (A14).
+**Step 3: if E did not see W.**
+- *E is a portal save, whatever side W came from:* **reject that field.** The user sees "City changed to Delhi by sales.user@… at 10:00:00", and can review and save again. Other fields in the same save whose versions are current are still saved, because different fields never conflict. No clock is consulted. The user is present, so they can decide better than a timestamp can.
+- *E is a webhook (or reconcile result) against a portal W:* this is **the only cross-clock comparison**. The later one wins **only if it is later by more than ε = 2 s** (A12). Within ε we cannot tell the order, so **Salesforce wins** (A14). A webhook cannot be rejected back to its author, so it has to be decided by time.
+- *E is a webhook against a Salesforce W:* same clock, compare `occurredAt` (§8).
 
 **Step 4: record both.** The winner becomes current. The loser is in `field_history` with `applied = false`, so its value, actor and time are kept.
 
 "Saw" on the Salesforce side means "was in Salesforce when the sales user saved". Salesforce does not tell us what was actually on that user's screen, so a page left open for an hour still counts as having seen the value. This is a limit of what we can know, not a choice.
+
+### Full-record input: which fields actually changed
+
+The post-outage reconcile query (A7) returns whole records with one record-level timestamp. A webhook may also carry the full record instead of only the changed fields; the brief leaves that open. In both cases most fields in the payload did not change. Treating them all as edits at the record's timestamp would be wrong.
+
+> Sales changes only the phone during the outage. The reconcile returns the record with city = Pune and the phone change's timestamp. Our queued Noida is waiting. If city = Pune counted as a new Salesforce edit, it would beat Noida, and the staleness check would drop Noida. Finance's change would be lost to a value nobody edited.
+
+**Rule:** for full-record input, a field counts as a Salesforce edit **only if its value differs from `sf_value`**. A field equal to `sf_value` tells us Salesforce still holds what we already knew, so it creates no edit, no history row and no conflict. Fields that differ go through steps 1–4 as ordinary Salesforce edits.
+
+For changed-fields-only webhooks the payload already names what changed, so every field in it is an edit. If webhooks turn out to carry the full record, this same filter applies to them, so the design works under either answer.
+
+**Limits of full-record input:**
+- *The timestamp is the record's, not the field's.* A changed field gets the record's last-modified time, which may be later than when that field actually changed. In an ε comparison this can only make the Salesforce edit look newer, so the error leans towards Salesforce winning.
+- *The actor is the record's last modifier,* who may not be the person who changed this field. History records it as "last modifier per reconcile", not as a confirmed actor (A8).
+- *A → B → A in Salesforce during the outage* is invisible: the field equals `sf_value`, so it counts as unchanged. A queued portal value would then be sent over a sales edit that restored A. Only field history from Salesforce (A8) could close this.
 
 ### Worked examples
 
@@ -211,7 +227,9 @@ If W is a portal edit **in flight with no echo yet**, we cannot answer step 1. W
 
 **Sales corrects a portal edit.** Finance saves Noida at 10:00:00. It lands in Salesforce, and the echo says 10:00:01. Sales changes it to Delhi at 10:00:05 (Salesforce clock). `landed_at` 10:00:01 < 10:00:05, so sales saw Noida and **Delhi wins**.
 
-**Truly concurrent.** Finance loaded the form before sales' Delhi edit existed and saves Noida 1 s after it. `base_version` ≠ Delhi's version, so finance did not see it. 1 s is within ε, so **Delhi wins** and Noida is kept in history with `applied = false`.
+**Finance's form is out of date.** Finance loaded the form before sales' Delhi edit existed and saves Noida 1 s after it. `base_version` ≠ Delhi's version, so finance did not see Delhi. **The city field is rejected**, and finance is shown "changed to Delhi by sales.user@… at 10:00:00". The 1 s gap is never looked at. If finance saves Noida again from the refreshed form, the first example applies and Noida wins.
+
+**A webhook that did not see our value.** This is the only case decided by clocks. The correction timeline below shows it: Delhi arrives against a Noida it did not see, 1 s apart and within ε, so Delhi wins.
 
 ### Keeping Salesforce in line: corrections
 
@@ -237,8 +255,10 @@ The local rules decide the winner in Postgres. Salesforce can still hold somethi
 
 For each field in a matched echo:
 - **Same value as we sent:** this confirms the write. Set `landed_at` on the edit's history row, and update `sf_value` / `sf_occurred_at`. It is not a new edit: no new history row, nothing queued.
-- **Different value:** Salesforce automation changed what we sent, for example a flow reformatting `+919876543210` to `+91 98765 43210`. **Adopt Salesforce's value as the winner.** We write a new history row with `source = salesforce` and actor "Salesforce automation, on write by <portal user>", and set `value = sf_value`. They now agree, so nothing is corrected. Without this, we would send our format, the flow would reformat it, and we would correct it again, forever.
-- **A field we did not send:** automation side effect. Treat it as an ordinary Salesforce edit through steps 1–4.
+- **Different value:** Salesforce automation changed what we sent, for example a flow reformatting `+919876543210` to `+91 98765 43210`. Update `sf_value` either way, and write a history row with `source = salesforce` and actor "Salesforce automation, on write by <portal user>". Then:
+  - **If the edit we sent is still the winner** (its version is still the field's current `version`): **adopt Salesforce's value as the winner**, and set `value = sf_value`. They now agree, so nothing is corrected. Without this, we would send our format, the flow would reformat it, and we would correct it again, forever.
+  - **If something newer has won since we sent it** (a later portal save, or a sales edit that beat it): do not adopt. The automation reformatted a value that is no longer current, so it must not overwrite the newer winner. The history row gets `applied = false`. The normal correction rule then sees `value ≠ sf_value` and sends the current winner. If automation reformats that one too, its echo comes back for an edit that *is* the winner, and is adopted, so this still stops.
+- **A field we did not send:** if it differs from `sf_value`, it is an automation side effect: treat it as an ordinary Salesforce edit through steps 1–4. If it equals `sf_value`, it is unchanged (the full-record filter above), so ignore it.
 
 An echo whose `occurredAt` is older than a Salesforce edit we already applied changes nothing. Both times are on Salesforce's clock, and the newer one stands.
 
@@ -248,8 +268,9 @@ The in-flight row ends when its echo is matched, or after the 15 s backstop read
 
 | Tie | Resolution |
 |---|---|
-| Portal vs Salesforce within ε, neither saw the other | Salesforce wins (A14) |
+| Webhook against a portal value it did not see, within ε | Salesforce wins (A14) |
 | Exactly equal timestamps across clocks | Same as above: inside ε |
+| Portal save against a value it did not see | Not a tie: the field is rejected, no clocks |
 | Two Salesforce events with the same `occurredAt` | Higher `eventId` wins. Consistent, though not meaningful (§8) |
 | Two portal saves | Cannot tie: the record lock serializes them, and history ids come from a sequence |
 
