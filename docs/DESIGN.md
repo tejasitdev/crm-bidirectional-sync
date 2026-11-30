@@ -332,7 +332,7 @@ The check compares versions, not values, because of this sequence: portal sets c
 
 ### History log: `field_history`
 
-One row per field per edit, from either side. What happened (value, actor, times, source) is never changed or deleted. Only two columns are filled in later, and each only once: `applied`, when a parked edit is decided (§7), and `landed_at`, when a portal edit's echo is matched (§7). A unique constraint on `(source, origin_id, field)` means the same edit can never be recorded twice (§8).
+One row per field per edit, from either side. What happened (value, actor, times, source) is never changed or deleted. Only a few columns are filled in later, and each only once: `applied`, when a parked edit is decided (§7); `landed_at`, when a portal edit's echo is matched (§7); and `confirmed_event_id` with `confirmed_actor`, when a late webhook matches an edit the reconcile already recorded (§10). A unique constraint on `(source, origin_id, field)` means the same edit can never be recorded twice (§8).
 
 | Column | Meaning |
 |---|---|
@@ -346,6 +346,7 @@ One row per field per edit, from either side. What happened (value, actor, times
 | `origin_id` | Salesforce `eventId`, or our id for the portal save |
 | `applied` | Whether this edit became the current value (false for an older edit that arrived late). Empty while parked |
 | `landed_at` | Portal edits only: the echo's `occurredAt`, meaning when it landed in Salesforce (§7) |
+| `confirmed_event_id`, `confirmed_actor` | Reconcile rows only: filled once if the edit's own webhook arrives later (§10). Until then, `actor` is the record's last modifier, which may be someone else |
 
 A portal save writes the record, its `field_history` rows, and the `outbox` merge **in one Postgres transaction**. Merging in the queue therefore never loses history. If finance changes the city twice before the first change is sent, Salesforce gets one call with the second value, and the history keeps both edits with their actors and times.
 
@@ -818,12 +819,15 @@ T = reconciled_through − 1 h
 - **`reconciled_through` is moved only by a completed reconcile run,** never by webhooks. It is set to Salesforce's time when that run's query *started* (from the response `Date` header), minus ε. A change made during the run is caught by the next run, or by its webhook.
 - **The 1 h margin** covers changes that commit in Salesforce slightly after their `LastModifiedDate`, and the 1-second resolution of `Date`. Overlap is cheap: the full-record filter (§7) turns already-known fields into no-ops, so extra pages cost only calls.
 - **The reconcile also runs every 15 minutes**, outage or not. A silent webhook stop is then caught within about 15 minutes, whatever its cause and whether or not we detected it. That includes the wrong-secret case (§11), which becomes delayed rather than lost.
+- **A periodic run reads only changes older than 2 minutes:** `LastModifiedDate` in `[T, start − 2 min)`, and `reconciled_through` is set to `start − 2 min − ε`. Without that lag, a sales edit made just before a run would usually be read by the reconcile before its webhook arrived. The reconcile would record it with the record's last modifier as actor (§7), and the webhook would then add a second history row for the same edit. At peak that would happen on every run. With the lag, the webhook has normally been applied already, so the reconcile sees the field equal to `sf_value` and does nothing.
+- **The post-outage run reads everything, up to now,** with no 2-minute lag. Webhooks from the outage may never come. Our backlog drains straight after this run (see "Order" below), so a sales edit from the outage's last 2 minutes that the run skipped would be overwritten by the drain in Salesforce, and the next run would see only our value: a silent loss. The duplicate risk this reopens is bounded to the few minutes around recovery, and the rule below covers it.
+- **A webhook arriving after the reconcile has already recorded its edit** (a webhook delayed past 2 minutes, or the post-outage run) is matched instead of recorded twice. The match is: same record and field, same value, and the reconcile row is the latest Salesforce row for that field. Then no new history row is written. The reconcile row gets the webhook's `eventId` and actor in two fill-once columns (`confirmed_event_id`, `confirmed_actor`, §4), so the history ends up with the right person, exactly once. Matches are counted. A high count means webhooks are routinely later than 2 minutes, and the lag should grow.
 - Reconcile results enter `inbound_events` as full-record events (source `reconcile`), so they go through the same apply path and rules as webhooks (§5, §7).
 
 **Cost (A7 as assumed, 2,000 records per page):**
 
 ```
-periodic run, peak:   window 15 min + 1 h = 75 min × 12 edits/s = 54,000 changes
+periodic run, peak:   window 15 min + 1 h = 75 min × 12 edits/s = 54,000 changes  (the 2 min lag shifts the window, not its size)
                       54,000 ÷ 2,000 = 27 calls per run (upper bound)
                       27 × 96 runs/day ≈ 2,600 calls/day ≈ 0.5% of A11's 500,000
 after a 6 h outage:   (6 h + 1 h) × 12/s = 302,400 changes ÷ 2,000 ≈ 152 calls
