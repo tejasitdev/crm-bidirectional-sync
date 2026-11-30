@@ -82,6 +82,33 @@ Each assumption has the question we would ask the client and what changes if the
 - *Question:* should some fields belong to one side instead? For example, finance could own the billing city and sales the phone.
 - *If yes:* a per-field owner replaces this tie rule. The rest of §7 is unchanged.
 
+### Creates and IDs (APIs the brief does not give us)
+
+**A16. We may add a unique external-ID field, `Portal_Id__c`, to Account and Contact in Salesforce, and the record API supports *upsert* by that field.** Upsert creates the record if no record has that `Portal_Id__c` and updates it if one does, and it returns the Salesforce `Id` either way.
+- **This conflicts with the brief.** The brief says Salesforce "stays as it is", and adding a field is a change to the client's Salesforce configuration, even though it is small and touches no data. We ask before relying on it.
+- *Question:* may we add `Portal_Id__c` to Account and Contact? Is upsert by external ID available to our integration user?
+- *If not, the fallback:* a create is a plain create. When a create times out (outcome unknown, §9), we run **one exact-match query** before resending:
+  - contacts by `Email`, customers by `Name`;
+  - limited to records **created by our integration user after we sent**, which rules out most look-alikes.
+  - One match: take its `Id` as `sf_id`, and do not resend. None: resend the create once. More than one: do not resend; alert and let a person decide.
+  - We use an exact field query, not Salesforce's full-text search, because the search index can lag behind a record that was just created.
+  - This needs a query-by-field API (assumed, like the reconcile query in A7). It is less safe than upsert: a contact with no email, or a missed match, can still produce a duplicate. Without `portalId` in webhooks (A18), we also match a create's echo by integration user, object type and identical field values to the in-flight create.
+
+**A17. Customers are Salesforce Accounts and contacts are Contacts. A contact's "customer they belong to" is its `AccountId`.**
+- *Question:* is that the mapping, or does the client use a custom object?
+
+**A18. We add two fields to the webhook payload: `portalId` (the record's `Portal_Id__c`) and, for contacts, `customerId` (the `AccountId`).** The brief allows added fields if we say why:
+- `portalId` lets us match the echo of our own create even when it arrives before the create call returns, when we don't yet know the Salesforce `Id`. Without it, that echo would look like a new Salesforce record, and we would make a duplicate in the portal.
+- `customerId` lets us link a contact to its customer without an extra read.
+- *Question:* can the client's webhook configuration include these fields?
+- *If not:* we read each unknown record once by `Id` (one call) before deciding whether it is new.
+
+**A19. We do not detect the same real-world customer or contact being created on both sides.** If sales creates "Acme Ltd" in Salesforce while finance creates "Acme Ltd" in the portal, each create syncs to the other side, and both systems end up with **two records**. Each record is correct on its own. Nothing is lost, but there is a duplicate (§12).
+- *Question:* how often does this happen, and does the client want it caught? If so, by which fields (name, email, tax id), and who merges the two?
+- *If they want it caught:* creates need a match step: a query by those fields before creating, and a review queue for likely matches. Merging two records means deleting one, which needs deletes, and deletes are out of scope. This is a project of its own.
+
+We also read one record by `Id`. §7 and §9 already rely on that read, and it is a standard record API call.
+
 ### Webhook delivery
 
 **A15. A redelivered webhook carries the same `eventId` as the original, and Salesforce stops redelivering an event within 72 hours.**
@@ -106,13 +133,15 @@ The rest of the schema (current record tables, ID mapping, webhook dedup) is TBD
 | Column | Meaning |
 |---|---|
 | `id` | Row id |
-| `object_type`, `record_id` | The record this call will update |
+| `object_type`, `portal_id` | The record this call is for. Keyed on our own id, because a record created in the portal has no Salesforce `Id` until its create succeeds (§6) |
+| `operation` | `upsert` (create or update by `Portal_Id__c`) or `update` (by Salesforce `Id`), chosen at send time (§6) |
+| `depends_on` | The `portal_id` of a record this call refers to, for example a contact's new customer. The row waits until that record has a Salesforce `Id` (§6) |
 | `fields` | JSON map of field → `{value, version}`. `version` is the `field_history` row id of the portal edit that set this value |
 | `status` | `pending`, `sending` (call made, no answer yet) or `sent` (Salesforce accepted it, echo not yet matched) |
 | `attempts`, `next_attempt_at` | Retry state; survives restarts |
 | `created_at`, `updated_at` | Server clock |
 
-A record has at most one `pending` row, enforced by a unique index on `(object_type, record_id)` where `status = 'pending'`. It also has at most one **in-flight** row, meaning `sending` or `sent`. A write stays in flight until its echo is matched (§7), not just until the HTTP response, because the echo is what tells us when the write landed.
+A record has at most one `pending` row, enforced by a unique index on `(object_type, portal_id)` where `status = 'pending'`. It also has at most one **in-flight** row, meaning `sending` or `sent`. A write stays in flight until its echo is matched (§7), not just until the HTTP response, because the echo is what tells us when the write landed.
 
 **Merge rule for a new portal edit to record R:**
 1. If R has a `pending` row, merge the edit into it field by field. A field in the new edit overwrites that field's value in the row. Other fields in the row stay as they are.
@@ -145,7 +174,7 @@ One row per field per edit, from either side. What happened (value, actor, times
 
 | Column | Meaning |
 |---|---|
-| `object_type`, `record_id`, `field` | What changed |
+| `object_type`, `portal_id`, `field` | What changed. Keyed on our own id, which every record has from its first moment, whichever side created it (§6) |
 | `old_value`, `new_value` | Before and after, as we saw them |
 | `actor` | Salesforce: `changedBy` from the webhook. Portal: the signed-in user from the session, not from the request body |
 | `source` | `salesforce` or `portal` |
@@ -163,7 +192,87 @@ TBD
 
 ## 6. Outbound path (portal edit → Salesforce)
 
-TBD. The queue and its merge rule are in §4. Capacity check at peak: 8 calls/s plus 10% retries ≈ 8.8 calls/s, which is 11% of the 80/s ceiling. Queue wait is negligible. End-to-end delay is how often the worker checks for work (about 1 s) plus the Salesforce response time (0.3–1 s). That is well under 30 s.
+The queue, its merge rule and the staleness check are in §4. This section covers creates and the links between records. Updates to existing records are the general case in §4 and §7.
+
+### IDs: two per record, one mapping
+
+Every record in Postgres has:
+- `portal_id`: a UUID **we assign at the moment the record first exists**, whichever side created it. All our tables key on it (§4).
+- `sf_id`: the Salesforce `Id`. It is unique, and empty until Salesforce has the record.
+
+| Created in | `portal_id` | `sf_id` | `Portal_Id__c` in Salesforce |
+|---|---|---|---|
+| Portal | Assigned at save | Filled when the create succeeds or its echo arrives | Set by our create |
+| Salesforce | Assigned when the first webhook arrives | From the webhook's `recordId` | Empty. We don't need it, because we look these up by `sf_id` |
+
+### Creates that retry safely
+
+A portal create is an **upsert by `Portal_Id__c`** (A16), with `Portal_Id__c = portal_id`:
+- **First attempt:** no record has that `Portal_Id__c`, so Salesforce creates one and returns its `Id`.
+- **Retry after a timeout:** if the first attempt landed, the upsert finds that record and updates it with the same values, so there is no duplicate. If it didn't land, the upsert creates it now.
+
+So a create needs **no read-before-resend**. The §9 timeout rule (read, then resend once) is still used for updates, but a create just resends the upsert. One unique key in Salesforce makes the whole thing safe to repeat. If the client will not allow the field, a timed-out create instead runs one exact-match query by email or name before resending (A16 fallback). That is weaker, and can occasionally produce a duplicate.
+
+**Recording the `Id`:** whichever arrives first fills `sf_id`: the upsert response, or the create's echo, matched by its `portalId` (A18). The echo can win the race, which is why A18 adds that field. Whichever arrives second finds `sf_id` already set and changes nothing.
+
+**Updates to a record whose create has not been sent yet** merge into the same pending row (§4), so the create carries the latest values in one call. **Updates while the create is in flight** go into a new pending row, which waits for the in-flight row to end (§4). By then `sf_id` is known.
+
+**Choosing the operation at send time:** `update` by `sf_id` if we have it, otherwise `upsert` by `Portal_Id__c`. A record created in Salesforce always has an `sf_id`, so it never needs `Portal_Id__c`.
+
+### Dependencies: customer first, then contact
+
+Finance creates customer C and then contact K belonging to C. K's create needs C's Salesforce `Id` for `AccountId`, and C has none yet.
+
+**Rule:** an outbox row that refers to another record without an `sf_id` gets `depends_on` = that record's `portal_id`. The worker **skips a row whose dependency has no `sf_id` yet**. When it sends the row, it fills in `AccountId` from the dependency's `sf_id` at that moment. The queue stores `portal_id`s, never a Salesforce `Id` that does not exist yet.
+
+```
+t=0.0  finance saves C               outbox: C upsert
+t=0.5  finance saves K (customer=C)  outbox: K upsert, depends_on=C       (skipped: C has no sf_id)
+t=1.0  worker sends C                C in flight
+t=1.4  C's upsert returns Id 001…    C.sf_id set                          (K now eligible)
+t=2.0  worker sends K with AccountId=001…
+```
+
+- **Latency:** K waits for one round trip of C's create, about 1–2 s, so it stays far inside 30 s. K waits for C's *response*, not for C's echo, because the `Id` is all K needs.
+- **The same rule covers updates.** Moving an existing contact to a customer that is still being created waits the same way.
+- **Outage:** C and K are both queued, and the drain respects `depends_on`. C was saved first, so it is usually sent first anyway. The arithmetic in §10 does not change, because a create is one call like an update.
+- **C is rejected permanently** (for example, a Salesforce validation error): C's row is marked failed and stops retrying. Everything that depends on C waits. Both show as "not synced" in the portal, and we alert (§11). We never send K without its customer.
+- **What we did not use:** Salesforce can set a lookup by the parent's external ID, and that would avoid the wait. It still fails if C has not been created yet, so the ordering rule is needed either way. That makes it an optimisation for later, not a replacement.
+
+### First webhook for a new record is an edit, not the create
+
+Webhooks can arrive out of order, so the create of record R (10:00) can arrive after an edit to R (10:01). The edit names an `Id` we have never seen.
+
+**Rule: create R from the edit, and let the create fill in the rest.**
+- The edit makes a new portal record with a new `portal_id` and `sf_id` = the event's `recordId`. The fields the edit named get their values and `sf_occurred_at` = 10:01. The fields it did not name are empty, with no `sf_occurred_at`.
+- **When the create (10:00) arrives,** it is handled per field by the §8 rules:
+  - Fields with no `sf_occurred_at` (empty so far) are filled from the create.
+  - Fields the edit already set are newer, so the create's values for them go to history with `applied = false`, and the current value stays.
+- **A create event is treated as a changed-fields event,** even if webhooks carry the full record. Every value in a create really was set by that create. So the full-record skip rule (§7) does not apply to it: an older field still gets its history row with the creator as actor.
+- **Backstop:** if the create has not arrived within **15 s**, we read R by `Id` once (one call) and fill the empty fields from it. This also covers a lost create webhook.
+- **Until then** R shows in the portal with some fields empty. It is not queued anywhere, because a webhook never queues anything (§9). Empty on both sides of the §7 comparison means `value = sf_value`, so no correction is triggered.
+- With A18, the edit carries `customerId` for a contact, so even a partial contact is linked to its customer. That then follows the rule in the next subsection.
+
+### Contact webhook before its customer
+
+A sales user creates customer C and contact K. K's webhook arrives first, with `customerId` = C's `Id` (A18), which we have never seen.
+
+**Rule: store the contact now, and link it when the customer turns up.**
+- K is saved straight away with its customer recorded as **unresolved**. We keep `customer_sf_id` = C's `Id` and leave `customer_portal_id` empty. K is visible in the portal within the 30 s target, with its customer shown as "syncing".
+- **When C's webhook arrives,** C is created with its own `portal_id`. Then every contact waiting for C's `Id` is linked, in the same transaction, through an index on `customer_sf_id`.
+- **Backstop:** if C has not arrived within **15 s**, we read C from Salesforce by `Id` (one call) and process it as a Salesforce record, as if its webhook had come. This also covers C's webhook being lost.
+- **During an outage** that read fails as well. K stays unresolved until the post-outage reconcile (§10) brings C in.
+
+**Why not the alternatives:**
+- *Holding K's webhook until C arrives:* if C's webhook is lost, K waits forever, and it misses the 30 s target even when nothing is lost.
+- *Rejecting K so Salesforce redelivers it:* that depends on retry behaviour we have not confirmed (A9), and wastes deliveries.
+- *Reading C every time:* a call per contact, when C's own webhook usually arrives within a second.
+
+**The customer field in §7.** For a contact's customer, `value` holds C's `portal_id` and `sf_value` holds C's Salesforce `Id`, and they are compared through the ID mapping. While the link is unresolved the two cannot be compared, so no correction is queued for that field until C resolves. The other fields of K sync normally.
+
+### Capacity
+
+At peak: 8 calls/s plus 10% retries ≈ 8.8 calls/s, which is 11% of the 80/s ceiling. Queue wait is negligible. End-to-end delay is how often the worker checks for work (about 1 s) plus the Salesforce response time (0.3–1 s). That is well under 30 s.
 
 ## 7. Conflict rule (both sides change the same record)
 
@@ -482,4 +591,9 @@ TBD
 
 ## 12. Out of scope this weekend
 
-TBD
+**Set by the brief:** deletes, Salesforce login screens, a visual user interface, a second region, and a load test against real Salesforce.
+
+**Left out by us:**
+- **Duplicate detection across sides (A19).** The same customer or contact created in both systems at about the same time becomes two records on both sides. We record it as a known gap and an open question. Catching it needs a matching rule, a review queue and merges, and merges need deletes.
+
+(More to add as the remaining sections are written.)
