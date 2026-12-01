@@ -173,6 +173,7 @@ We also read one record by `Id`. §7 and §9 already rely on that read, and it i
 - *Order between portal saves* does not use time at all. Saves lock the record and commit one at a time, and history ids come from a sequence (§7). Time matters only against a webhook, and then only beyond ε (A12, A14).
 - *Actor:* the signed-in user from the session. An `editedBy` in the body (as in the brief's sample) is ignored (§2, Interface 3).
 - *Question:* does the portal have server-side sessions we can trust for identity? We assume it does.
+- *If wrong:* we cannot trust the actor. History would record whatever identity the client claims, and the "changed by" shown on a rejected field could name the wrong person. We would need another way to identify users, such as a signed token from the client's identity provider that the server verifies on every save. Until that exists, portal actors are stored as unverified. Time is unaffected, because it comes from our server clock either way.
 
 **A23. When two portal users edit the same field, the later save is rejected for that field if its form did not show the earlier save.**
 - *What the second user sees:* the field rejected, with the current value, who changed it and when (409, or 200 if other fields saved; §2 Interface 3). They can save again from the new version.
